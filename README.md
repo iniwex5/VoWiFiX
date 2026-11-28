@@ -57,9 +57,9 @@ flowchart TB
 | 层级 | 组件 / 目标路径 | 具体作用 |
 | :--- | :--- | :--- |
 | **Layer 1** | `root-module/system.prop` | 注入 `persist.dbg.ims_volte_enable=1`、`volte_avail_ovr=1`、`vt_avail_ovr=1`、`wfc_avail_ovr=1`。 |
-| **Layer 2** | `CarrierConfigHook` | 在 `OplusCarrierConfigLoader` / `CarrierConfigLoader`、`CarrierConfigManager` 及 `ImsManager` 中开启 `editable_wfc_*`、去 Entitlement 校验、强制 `WIFI_PREFERRED (2)`、`EPDG_ADDRESS_PLMN (1)` 与 `{0, 1}` 地址优先级、ColorOS 显示键及 `wfc_carrier_name_override_by_pnn_bool`，并在 `IccRecords` 与 `CarrierDisplayNameResolver` 注入归属运营商名称防空兜底。 |
-| **Layer 2** | `LocationGeoHook` / `CountrySpoofer` | 为启用了 VoWiFi 伪装的卡槽统一覆盖 `TelephonyManager`、`LocaleTracker`（含 `getCurrentCountry` 与 `getCountryOverride` 时区栈豁免）、`CountryDetector`、高通 `ImsSenderRxr`/`ImsServiceSub` Geolocation 及 `com.qualcomm.qti.cne` 国家码，返回卡归属 ISO；基于跨槽物理所在国 MCC、有效蜂窝制式过滤与 `NITZ`/`TimeZoneDetector` 双层守卫识破无蜂窝假归属 PLMN 并阻断时区偏移。 |
-| **Layer 2** | `CellBlockHook` / `CellBlockConfig` | 为启用禁蜂窝的非豁免卡槽下发非持久化手动锁空网 `00101`、拦截系统自动选网恢复并在对外 `TelephonyRegistryManager`/`SignalStrengthController` 出口净化状态栏显示；支持 `MCC=460` 国内卡自动豁免。 |
+| **Layer 2** | `CarrierConfigHook` | 在 `OplusCarrierConfigLoader` / `CarrierConfigLoader`（含非 ColorOS 广播覆盖同步）、`CarrierConfigManager` 及 `ImsManager` 中开启 `editable_wfc_*`、去 Entitlement 校验、强制 `WIFI_PREFERRED (2)`、`EPDG_ADDRESS_PLMN (1)` 与 `{0, 1}` 地址优先级、ColorOS 显示键及 `wfc_carrier_name_override_by_pnn_bool`，并在 `IccRecords` 与 `CarrierDisplayNameResolver` 注入归属运营商名称防空兜底。 |
+| **Layer 2** | `LocationGeoHook` / `CountrySpoofer` | 为启用了 VoWiFi 伪装的卡槽统一覆盖 `TelephonyManager`、`WifiManager`（含主动国家码变更回调）、`LocaleTracker`（含 `getCurrentCountry` 与 `getCountryOverride` 时区栈豁免）、`CountryDetector`、Android 12+ Wi-Fi APEX `WifiCountryCode`、高通 `ImsSenderRxr`/`ImsServiceSub`（含 `org.codeaurora.ims` 与 `com.qualcomm.qti.ims`）Geolocation 及 `com.qualcomm.qti.cne` 国家码，返回卡归属 ISO；基于跨槽物理所在国 MCC、有效蜂窝制式过滤与 `NITZ`/`TimeZoneDetector` 双层守卫识破无蜂窝假归属 PLMN 并阻断时区偏移。 |
+| **Layer 2** | `CellBlockHook` / `CellBlockConfig` | 为启用禁蜂窝的非豁免卡槽下发非持久化手动锁空网 `00101`、拦截系统自动选网恢复、在对外 `TelephonyRegistryManager`/`SignalStrengthController` 出口净化状态栏显示，并拦截 `NotificationMgr` 屏蔽「无服务 · 所选网络不可用」弹窗通知；支持 `MCC=460` 国内卡自动豁免。 |
 | **Layer 3** | `/efsprofiles/overideconfig` (`_Subscription01`) | `vowifix-efs` 仅合并 `[ILS:IlsGeoLocImsWlan]` 4 项优先级/国家码覆盖键与 `[SIPConfig:GeoLocation]` `iEnableCellInfoInPANI=0`、`[SIPConfig:FeatureFlags]` `IsCNIEnabled=0`。 |
 | **Layer 3** | `/nv/item_files/ims/qp_ims_service_enablement_config` | `vowifix-efs` 在不改变 `1024 B` 结构的前提下仅做最小 3 字节解锁：`0x08 != 0x01 -> 0x01`（总开关）、`0x09 ∈ {0x00,0x03,0x04} -> 0x01`（Wi-Fi 优先）、`0x0D == 0x02 -> 0x01`（解除漫游封锁）。 |
 | **Layer 3** | `/data/iwlan_s2b_config.xml` (`_Subscription01`) | `vowifix-efs` 采用 XML 注释感知匹配，仅对原厂已配置静态 `<fqdn>` 但关闭开关的槽位将 `<static_fqdn_enabled>FALSE</static_fqdn_enabled>` 改为 `TRUE`，无静态 `<fqdn>` 的槽位自动跳过。 |
@@ -81,9 +81,9 @@ flowchart TB
 ### 1. 安装模块与插件
 
 1. 从 Releases 下载（或自行构建）：
-   - `VoWiFiX-v1.0.10.zip`（**一体化 Root 模块**，模块 ID：`vowifix`，已内置配套控制台与 LSPosed 模块 APK）
-   - `VoWiFiX-LSPosed-v1.0.10.apk`（独立 APK 备选，仅在少数定制系统拦截安装期 `pm install` 时手动安装）
-2. 在 **KernelSU / APatch / Magisk** 管理器中刷入 `VoWiFiX-v1.0.10.zip`：
+   - `VoWiFiX-v1.0.11.zip`（**一体化 Root 模块**，模块 ID：`vowifix`，已内置配套控制台与 LSPosed 模块 APK）
+   - `VoWiFiX-LSPosed-v1.0.11.apk`（独立 APK 备选，仅在少数定制系统拦截安装期 `pm install` 时手动安装）
+2. 在 **KernelSU / APatch / Magisk** 管理器中刷入 `VoWiFiX-v1.0.11.zip`：
    - 开机态刷入时，安装脚本会通过 `pm install` 流式自动安装或无感覆盖升级 `VoWiFiX` APK（保留原有 Root 授权与 LSPosed 作用域，跳过同版本/降级安装且遇到签名不一致时不强行卸载）；
    - Recovery 环境刷入时，将在首次开机后由 `service.sh` 自动补装；
    - 若曾安装旧版 `vowifi_carrier_bypass`，安装脚本会自动从 `/data/adb/vowifi_efs_backup/` 无损迁移历史备份与日志至 `/data/adb/vowifix/`。
@@ -93,6 +93,7 @@ flowchart TB
    - `com.android.settings`（系统设置）
    - `com.oplus.wirelesssettings`（无线设置，ColorOS/Oplus 设备）
    - `org.codeaurora.ims`（高通 IMS 服务）
+   - `com.qualcomm.qti.ims`（高通 IMS 服务，部分新平台与 `org.codeaurora.ims` 并存）
    - `com.qualcomm.qti.cne`（高通连接引擎 CNE）
    - `vendor.qti.iwlan`（高通 iWLAN 服务）
    - `io.iniwex.vowifix`（控制台自身，用于实时展示模块激活自检状态）

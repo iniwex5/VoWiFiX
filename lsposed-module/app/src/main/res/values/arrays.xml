@@ -5,6 +5,7 @@
         <item>com.android.settings</item>
         <item>com.oplus.wirelesssettings</item>
         <item>org.codeaurora.ims</item>
+        <item>com.qualcomm.qti.ims</item>
         <item>com.qualcomm.qti.cne</item>
         <item>android</item>
         <item>vendor.qti.iwlan</item>

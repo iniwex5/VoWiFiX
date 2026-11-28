@@ -92,14 +92,16 @@ public final class CarrierConfigHook {
         };
 
         // 实机 CarrierConfigLoader 子类：com.android.phone.OplusCarrierConfigLoader
-        Class<?> oplusLoader = XposedHelpers.findClassIfExists("com.android.phone.OplusCarrierConfigLoader", lpparam.classLoader);
+        final Class<?> oplusLoader = XposedHelpers.findClassIfExists("com.android.phone.OplusCarrierConfigLoader", lpparam.classLoader);
         if (oplusLoader != null) {
             XposedBridge.hookAllMethods(oplusLoader, "getConfigForSubIdWithFeature", bundlePatchHook);
             XposedBridge.hookAllMethods(oplusLoader, "getConfigSubsetForSubIdWithFeature", bundlePatchHook);
             XposedBridge.hookAllMethods(oplusLoader, "broadcastConfigChangedIntent", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    applyToOverrideArray(param.thisObject, (int) param.args[0], true);
+                    if (param.args != null && param.args.length > 0 && param.args[0] instanceof Integer) {
+                        applyToOverrideArray(param.thisObject, (int) param.args[0], true);
+                    }
                 }
             });
             XposedBridge.log(TAG + "Hooked OplusCarrierConfigLoader");
@@ -110,6 +112,17 @@ public final class CarrierConfigHook {
         if (baseLoader != null) {
             XposedBridge.hookAllMethods(baseLoader, "getConfigForSubIdWithFeature", bundlePatchHook);
             XposedBridge.hookAllMethods(baseLoader, "getConfigSubsetForSubIdWithFeature", bundlePatchHook);
+            XposedBridge.hookAllMethods(baseLoader, "broadcastConfigChangedIntent", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (oplusLoader != null && oplusLoader.isInstance(param.thisObject)) {
+                        return;
+                    }
+                    if (param.args != null && param.args.length > 0 && param.args[0] instanceof Integer) {
+                        applyToOverrideArray(param.thisObject, (int) param.args[0], false);
+                    }
+                }
+            });
             XposedBridge.hookAllMethods(baseLoader, "dump", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {

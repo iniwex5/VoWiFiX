@@ -11,10 +11,14 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.telephony.ServiceState;
 import android.telephony.SignalStrength;
+import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyDisplayInfo;
 import android.telephony.TelephonyManager;
 
 import java.lang.reflect.Constructor;
+import java.util.Collections;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import de.robv.android.xposed.XC_MethodHook;
@@ -43,6 +47,10 @@ public final class CellBlockHook {
     private static final long[] SELF_AUTO_RESTORE_UNTIL_MS = new long[]{0L, 0L};
     private static final boolean[] PENDING_RESYNC_AFTER_CALL = new boolean[]{false, false};
     private static final long[] LAST_SANITIZE_SYNC_MS = new long[]{0L, 0L};
+    private static final Set<Class<?>> HOOKED_NOTIF_MGR_CLASSES =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final AtomicBoolean PHONE_GLOBALS_HOOKED = new AtomicBoolean(false);
+    private static final ThreadLocal<Boolean> IN_NOTIF_CANCEL = new ThreadLocal<>();
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static volatile Runnable pendingSyncRunnable;
     private static volatile Runnable pendingCallResyncRunnable;
@@ -58,6 +66,7 @@ public final class CellBlockHook {
         }
         hookNetworkSelectionControl(lpparam.classLoader);
         hookSignalAndDisplaySanitizer(lpparam.classLoader);
+        hookNetworkSelectionNotifications(lpparam.classLoader);
     }
 
     /**
@@ -286,6 +295,7 @@ public final class CellBlockHook {
         }
 
         if (invoked) {
+            cancelNetworkSelectionForSlot(cl, phone, slotId);
             scheduleExternalRefresh(cl, slotId);
         }
     }
@@ -541,6 +551,222 @@ public final class CellBlockHook {
     }
 
     /**
+     * 拦截禁蜂窝激活槽位因手动锁空网 00101 触发的「无服务 · 所选网络不可用」弹窗通知，兼容 AOSP 与各 OEM 子类。
+     */
+    private static void hookNetworkSelectionNotifications(final ClassLoader cl) {
+        String[] candidateClasses = new String[]{
+                "com.android.phone.NotificationMgr",
+                "com.meizu.phone.MzNotificationMgr",
+                "com.android.phone.MzNotificationMgr"
+        };
+        for (String name : candidateClasses) {
+            Class<?> cls = XposedHelpers.findClassIfExists(name, cl);
+            if (cls != null) {
+                hookNotificationMgrClassHierarchy(cls, cl);
+            }
+        }
+
+        Class<?> baseNotifCls = XposedHelpers.findClassIfExists("com.android.phone.NotificationMgr", cl);
+        if (baseNotifCls != null) {
+            XposedBridge.hookAllMethods(baseNotifCls, "init", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    Object res = param.getResult();
+                    if (res != null) {
+                        hookNotificationMgrClassHierarchy(res.getClass(), cl);
+                    }
+                }
+            });
+        }
+
+        if (PHONE_GLOBALS_HOOKED.compareAndSet(false, true)) {
+            Class<?> globalsCls = XposedHelpers.findClassIfExists("com.android.phone.PhoneGlobals", cl);
+            if (globalsCls != null) {
+                XposedBridge.hookAllMethods(globalsCls, "onCreate", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        Object mgr = extractNotificationMgrFromPhoneGlobals(param.thisObject);
+                        if (mgr != null) {
+                            hookNotificationMgrClassHierarchy(mgr.getClass(), cl);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    private static void hookNotificationMgrClassHierarchy(Class<?> cls, final ClassLoader cl) {
+        for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            if (!cur.getName().contains("NotificationMgr") || !HOOKED_NOTIF_MGR_CLASSES.add(cur)) {
+                continue;
+            }
+            XposedBridge.hookAllMethods(cur, "showNetworkSelection",
+                    createNetworkSelectionNotifHook(cl, false));
+            XposedBridge.hookAllMethods(cur, "updateNetworkSelection",
+                    createNetworkSelectionNotifHook(cl, true));
+            XposedBridge.log(TAG + "Hooked network selection notification on " + cur.getName());
+        }
+    }
+
+    private static XC_MethodHook createNetworkSelectionNotifHook(
+            final ClassLoader cl, final boolean isUpdateMethod) {
+        return new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (Boolean.TRUE.equals(IN_NOTIF_CANCEL.get())) {
+                    return;
+                }
+                int[] resolved = resolveSlotAndSubIdFromNotifArgs(cl, param.thisObject, param.args, isUpdateMethod);
+                int slotId = resolved[0];
+                int subId = resolved[1];
+                if (slotId < 0 || slotId >= 2) {
+                    return;
+                }
+                Object phone = getPhoneBySlot(cl, slotId);
+                Context ctx = safeGetContext(phone);
+                if (ctx == null) {
+                    ctx = safeGetNotificationMgrContext(param.thisObject);
+                }
+                if (ctx != null && shouldInterceptSlot(ctx, slotId)) {
+                    safeCancelNetworkSelection(param.thisObject, subId);
+                    param.setResult(null);
+                    XposedBridge.log(TAG + "slot" + slotId + " suppressed "
+                            + (isUpdateMethod ? "updateNetworkSelection" : "showNetworkSelection")
+                            + " (subId=" + subId + ")");
+                }
+            }
+        };
+    }
+
+    private static int[] resolveSlotAndSubIdFromNotifArgs(
+            ClassLoader cl, Object mgr, Object[] args, boolean isUpdateMethod) {
+        int subId = -1;
+        if (args != null) {
+            Class<?> phoneCls = XposedHelpers.findClassIfExists("com.android.internal.telephony.Phone", cl);
+            for (Object arg : args) {
+                if (arg != null && phoneCls != null && phoneCls.isInstance(arg)) {
+                    Integer phoneSlot = extractPhoneId(arg);
+                    int phoneSub = safeGetSubId(arg);
+                    if (phoneSlot != null && phoneSlot >= 0 && phoneSlot < 2) {
+                        return new int[]{phoneSlot, phoneSub};
+                    }
+                    if (phoneSub >= 0) {
+                        subId = phoneSub;
+                        break;
+                    }
+                }
+            }
+            if (subId < 0) {
+                // updateNetworkSelection 标准签名为 (int serviceState, int subId)，切勿把 args[0] 误作 subId
+                if (isUpdateMethod && args.length >= 2 && args[1] instanceof Integer) {
+                    subId = (Integer) args[1];
+                } else if (!isUpdateMethod && args.length >= 1 && args[0] instanceof Integer) {
+                    subId = (Integer) args[0];
+                }
+            }
+        }
+        int slotId = resolveSlotIdForSubId(cl, subId);
+        return new int[]{slotId, subId};
+    }
+
+    private static int resolveSlotIdForSubId(ClassLoader cl, int subId) {
+        if (subId < 0 || !SubscriptionManager.isValidSubscriptionId(subId)) {
+            return -1;
+        }
+        for (int i = 0; i < 2; i++) {
+            Object p = getPhoneBySlot(cl, i);
+            if (p != null && safeGetSubId(p) == subId) {
+                return i;
+            }
+        }
+        try {
+            int slot = SubscriptionManager.getSlotIndex(subId);
+            if (slot >= 0 && slot < 2) {
+                return slot;
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    private static int safeGetSubId(Object phone) {
+        if (phone == null) {
+            return -1;
+        }
+        try {
+            Object v = XposedHelpers.callMethod(phone, "getSubId");
+            if (v instanceof Number) {
+                return ((Number) v).intValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    private static Context safeGetNotificationMgrContext(Object mgr) {
+        if (mgr == null) {
+            return null;
+        }
+        try {
+            Object c = XposedHelpers.getObjectField(mgr, "mContext");
+            if (c instanceof Context) {
+                return (Context) c;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Object extractNotificationMgrFromPhoneGlobals(Object globals) {
+        if (globals == null) {
+            return null;
+        }
+        for (String field : new String[]{"notificationMgr", "mNotificationMgr"}) {
+            try {
+                Object mgr = XposedHelpers.getObjectField(globals, field);
+                if (mgr != null) {
+                    return mgr;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static void safeCancelNetworkSelection(Object mgr, int subId) {
+        if (mgr == null || subId < 0) {
+            return;
+        }
+        IN_NOTIF_CANCEL.set(Boolean.TRUE);
+        try {
+            XposedHelpers.callMethod(mgr, "cancelNetworkSelection", subId);
+        } catch (Throwable ignored) {
+        } finally {
+            IN_NOTIF_CANCEL.remove();
+        }
+    }
+
+    private static void cancelNetworkSelectionForSlot(ClassLoader cl, Object phone, int slotId) {
+        if (phone == null || slotId < 0 || slotId >= 2) {
+            return;
+        }
+        try {
+            Class<?> globalsCls = XposedHelpers.findClassIfExists("com.android.phone.PhoneGlobals", cl);
+            if (globalsCls == null) {
+                return;
+            }
+            Object globals = XposedHelpers.callStaticMethod(globalsCls, "getInstance");
+            Object mgr = extractNotificationMgrFromPhoneGlobals(globals);
+            if (mgr != null) {
+                hookNotificationMgrClassHierarchy(mgr.getClass(), cl);
+                int subId = safeGetSubId(phone);
+                safeCancelNetworkSelection(mgr, subId);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
      * 注册 Settings.Global 监听器并实时同步对应物理卡槽的 modemRaf 至遥测键。
      */
     private static void ensureObserverAndReportRaf(final Context ctx, final int slotId, final int modemRaf) {
@@ -776,7 +1002,9 @@ public final class CellBlockHook {
         if (phone == null || ctx == null) {
             return;
         }
-        if (!shouldInterceptSlot(ctx, slotId)) {
+        if (shouldInterceptSlot(ctx, slotId)) {
+            cancelNetworkSelectionForSlot(cl, phone, slotId);
+        } else {
             try {
                 Object ssc = XposedHelpers.callMethod(phone, "getSignalStrengthController");
                 if (ssc != null) {

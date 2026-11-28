@@ -5,9 +5,12 @@ import android.location.Location;
 import android.os.SystemClock;
 import android.util.Pair;
 
+import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -21,6 +24,10 @@ public final class LocationGeoHook {
 
     private static final String TAG = "[VoWiFiX][Geo] ";
     private static final int COUNTRY_SOURCE_SIM = 2;
+    private static final Set<Class<?>> HOOKED_WIFI_CC_CLASSES =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Set<Class<?>> HOOKED_WIFI_CALLBACK_CLASSES =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     private LocationGeoHook() {
     }
@@ -28,8 +35,9 @@ public final class LocationGeoHook {
     public static void init(XC_LoadPackage.LoadPackageParam lpparam) {
         String pkg = lpparam.packageName;
 
-        // 全作用域通用 TelephonyManager 拦截（P0）
+        // 全作用域通用 TelephonyManager 与 WifiManager 拦截（P0）
         hookTelephonyManager(lpparam);
+        hookWifiManager(lpparam);
 
         if ("com.android.phone".equals(pkg)) {
             hookLocaleTracker(lpparam);
@@ -38,7 +46,7 @@ public final class LocationGeoHook {
             hookNitzCountryGuard(lpparam);
         }
 
-        if ("org.codeaurora.ims".equals(pkg)) {
+        if ("org.codeaurora.ims".equals(pkg) || "com.qualcomm.qti.ims".equals(pkg)) {
             hookQtiImsGeolocation(lpparam);
         }
 
@@ -470,6 +478,88 @@ public final class LocationGeoHook {
         }
     }
 
+    /**
+     * 构造将首个非空字符串参数替换为伪装国家码的共享参数拦截 Hook。
+     */
+    private static XC_MethodHook createIsoArgReplaceHook(final boolean upperCase) {
+        return new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                String target = CountrySpoofer.getGlobalTargetIso();
+                if (target != null && param.args != null && param.args.length > 0
+                        && param.args[0] instanceof String && !((String) param.args[0]).isEmpty()) {
+                    param.args[0] = upperCase ? target.toUpperCase(Locale.US) : target.toLowerCase(Locale.US);
+                }
+            }
+        };
+    }
+
+    /**
+     * 构造将方法返回值替换为伪装国家码的共享返回值拦截 Hook。
+     */
+    private static XC_MethodHook createIsoResultHook(final boolean upperCase) {
+        return new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                String target = CountrySpoofer.getGlobalTargetIso();
+                if (target != null) {
+                    param.setResult(upperCase ? target.toUpperCase(Locale.US) : target.toLowerCase(Locale.US));
+                }
+            }
+        };
+    }
+
+    private static boolean hasMethodInHierarchy(Class<?> cls, String methodName) {
+        for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            try {
+                for (Method m : cur.getDeclaredMethods()) {
+                    if (methodName.equals(m.getName())) {
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 拦截客户端 WifiManager.getCountryCode 与 Android 11+ 活跃 Wi-Fi 国家码回调推送。
+     */
+    private static void hookWifiManager(XC_LoadPackage.LoadPackageParam lpparam) {
+        final XC_MethodHook upperArgHook = createIsoArgReplaceHook(true);
+        Class<?> wmCls = XposedHelpers.findClassIfExists("android.net.wifi.WifiManager", lpparam.classLoader);
+        if (wmCls != null) {
+            XposedBridge.hookAllMethods(wmCls, "getCountryCode", createIsoResultHook(true));
+            XposedBridge.hookAllMethods(wmCls, "registerActiveCountryCodeChangedCallback", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args == null) {
+                        return;
+                    }
+                    for (Object arg : param.args) {
+                        if (arg == null) {
+                            continue;
+                        }
+                        Class<?> cbCls = arg.getClass();
+                        if (hasMethodInHierarchy(cbCls, "onActiveCountryCodeChanged")
+                                && HOOKED_WIFI_CALLBACK_CLASSES.add(cbCls)) {
+                            XposedBridge.hookAllMethods(cbCls, "onActiveCountryCodeChanged", upperArgHook);
+                            XposedBridge.log(TAG + "Hooked WifiManager callback " + cbCls.getName());
+                        }
+                    }
+                }
+            });
+        }
+
+        Class<?> proxyCls = XposedHelpers.findClassIfExists(
+                "android.net.wifi.WifiManager$ActiveCountryCodeChangedCallbackProxy", lpparam.classLoader);
+        if (proxyCls != null && HOOKED_WIFI_CALLBACK_CLASSES.add(proxyCls)) {
+            XposedBridge.hookAllMethods(proxyCls, "onActiveCountryCodeChanged", upperArgHook);
+            XposedBridge.log(TAG + "Hooked WifiManager$ActiveCountryCodeChangedCallbackProxy");
+        }
+    }
+
     private static void hookQtiImsGeolocation(XC_LoadPackage.LoadPackageParam lpparam) {
         XC_MethodHook geoHook = new XC_MethodHook() {
             @Override
@@ -533,15 +623,16 @@ public final class LocationGeoHook {
 
         Class<?> relay = XposedHelpers.findClassIfExists("com.qualcomm.qti.cne.relay.WlanStaInfoRelay", lpparam.classLoader);
         if (relay != null) {
-            XposedHelpers.findAndHookMethod(relay, "cacheCountryCode", String.class, new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    String target = CountrySpoofer.getGlobalTargetIso();
-                    if (target != null) {
-                        param.args[0] = target.toLowerCase(Locale.US);
-                    }
-                }
-            });
+            if (hasMethodInHierarchy(relay, "cacheCountryCode")) {
+                XposedBridge.hookAllMethods(relay, "cacheCountryCode", createIsoArgReplaceHook(false));
+            }
+            if (hasMethodInHierarchy(relay, "getCountryCode")) {
+                XposedBridge.hookAllMethods(relay, "getCountryCode", createIsoResultHook(false));
+            }
+            if (hasMethodInHierarchy(relay, "onActiveCountryCodeChanged")) {
+                XposedBridge.hookAllMethods(relay, "onActiveCountryCodeChanged", createIsoArgReplaceHook(true));
+            }
+            XposedBridge.log(TAG + "Hooked WlanStaInfoRelay");
         }
     }
 
@@ -574,36 +665,68 @@ public final class LocationGeoHook {
             XposedBridge.hookAllMethods(ccd, "detectCountry", countryObjHook);
         }
 
-        Class<?> wcc = XposedHelpers.findClassIfExists("com.android.server.wifi.WifiCountryCode", lpparam.classLoader);
-        if (wcc != null) {
-            XC_MethodHook upperIsoHook = new XC_MethodHook() {
+        hookWifiCountryCodeInClassLoader(lpparam.classLoader);
+
+        // Android 12+ 将 Wi-Fi 服务拆入独立 APEX ClassLoader，在加载 WifiService 时再动态挂钩
+        Class<?> ssmCls = XposedHelpers.findClassIfExists("com.android.server.SystemServiceManager", lpparam.classLoader);
+        if (ssmCls != null) {
+            XposedBridge.hookAllMethods(ssmCls, "startServiceFromJar", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    String target = CountrySpoofer.getGlobalTargetIso();
-                    if (target != null) {
-                        param.setResult(target.toUpperCase(Locale.US));
+                    if (!containsWifiServiceArg(param.args)) {
+                        return;
+                    }
+                    Object res = param.getResult();
+                    if (res != null && res.getClass().getClassLoader() != null) {
+                        hookWifiCountryCodeInClassLoader(res.getClass().getClassLoader());
                     }
                 }
-            };
-            XC_MethodHook replaceCountryArgHook = new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    String target = CountrySpoofer.getGlobalTargetIso();
-                    if (target != null && param.args != null && param.args.length > 0
-                            && param.args[0] instanceof String && !((String) param.args[0]).isEmpty()) {
-                        param.args[0] = target.toUpperCase(Locale.US);
-                    }
-                }
-            };
+            });
+            XposedBridge.log(TAG + "Hooked SystemServiceManager.startServiceFromJar for Wi-Fi APEX");
+        }
+
+        hookTimeZoneDetectorGuard(lpparam);
+    }
+
+    private static boolean containsWifiServiceArg(Object[] args) {
+        if (args == null) {
+            return false;
+        }
+        for (Object arg : args) {
+            if (arg instanceof String && ((String) arg).toLowerCase(Locale.US).contains("wifi")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 在给定 ClassLoader 中幂等挂钩 WifiCountryCode 与 WifiServiceImpl 的国家码读写及监听推送入口。
+     */
+    private static void hookWifiCountryCodeInClassLoader(ClassLoader cl) {
+        if (cl == null) {
+            return;
+        }
+        final XC_MethodHook upperIsoHook = createIsoResultHook(true);
+        final XC_MethodHook replaceCountryArgHook = createIsoArgReplaceHook(true);
+
+        Class<?> wcc = XposedHelpers.findClassIfExists("com.android.server.wifi.WifiCountryCode", cl);
+        if (wcc != null && HOOKED_WIFI_CC_CLASSES.add(wcc)) {
             XposedBridge.hookAllMethods(wcc, "getCountryCode", upperIsoHook);
             XposedBridge.hookAllMethods(wcc, "getCurrentDriverCountryCode", upperIsoHook);
             XposedBridge.hookAllMethods(wcc, "pickCountryCode", upperIsoHook);
             XposedBridge.hookAllMethods(wcc, "setDefaultCountryCode", replaceCountryArgHook);
             XposedBridge.hookAllMethods(wcc, "setTelephonyCountryCodeAndUpdate", replaceCountryArgHook);
-            XposedBridge.log(TAG + "Hooked WifiCountryCode");
+            XposedBridge.hookAllMethods(wcc, "setOverrideCountryCode", replaceCountryArgHook);
+            XposedBridge.hookAllMethods(wcc, "notifyListener", replaceCountryArgHook);
+            XposedBridge.log(TAG + "Hooked WifiCountryCode in " + cl);
         }
 
-        hookTimeZoneDetectorGuard(lpparam);
+        Class<?> wsi = XposedHelpers.findClassIfExists("com.android.server.wifi.WifiServiceImpl", cl);
+        if (wsi != null && HOOKED_WIFI_CC_CLASSES.add(wsi) && hasMethodInHierarchy(wsi, "getCountryCode")) {
+            XposedBridge.hookAllMethods(wsi, "getCountryCode", upperIsoHook);
+            XposedBridge.log(TAG + "Hooked WifiServiceImpl.getCountryCode in " + cl);
+        }
     }
 
     private static int extractSlotIndexFromNitz(Object nitzStateMachine) {

@@ -23,6 +23,7 @@ public class VoWiFiXEntry implements IXposedHookLoadPackage {
             "com.android.settings",
             "com.oplus.wirelesssettings",
             "org.codeaurora.ims",
+            "com.qualcomm.qti.ims",
             "com.qualcomm.qti.cne",
             "android",
             "system",
@@ -33,7 +34,10 @@ public class VoWiFiXEntry implements IXposedHookLoadPackage {
             "com.android.phone",
             "com.android.settings",
             "com.oplus.wirelesssettings",
-            "org.codeaurora.ims"
+            "org.codeaurora.ims",
+            "com.qualcomm.qti.ims",
+            "com.qualcomm.qti.cne",
+            "vendor.qti.iwlan"
     ));
 
     @Override
