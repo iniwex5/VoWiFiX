@@ -59,6 +59,7 @@
 #define EFS2_DIAG_GET_SYNC_STATUS 0x31
 
 #define EFS2_DIAG_ENOENT 2
+#define EFS2_DIAG_ERANGE 34
 #define EFS2_DIAG_OPEN_WRONLY_TRUNC 0x0201
 #define EFS2_DEFAULT_MODE 0644
 #define EFS2_O_CREAT 0100U
@@ -1547,7 +1548,7 @@ static int efs_item_put_and_verify(const diag_ctx_t *ctx, const char *efs_path,
         goto item_put_done;
     }
 
-    size_t read_cap = (len < 64) ? 64 : len;
+    size_t read_cap = (size_t)st_size;
     if (efs_item_get(ctx, efs_path, read_cap, &verify_buf, &verify_len) != 0 ||
         verify_len != len || memcmp(verify_buf, data, len) != 0) {
         fprintf(stderr, "VERIFY FAILED: item read-back mismatch on %s\n", efs_path);
@@ -1571,8 +1572,11 @@ static int efs_read_auto(const diag_ctx_t *ctx, const char *efs_path,
     if (sr != 0) return sr;
     if (out_mode) *out_mode = st_mode;
     if (EFS2_S_ISITM(st_mode)) {
-        size_t req_len = (st_size > 0 && st_size <= EFS2_DIAG_MAX_ITEM_READ) ? (size_t)st_size : 64U;
-        return efs_item_get(ctx, efs_path, req_len, out_buf, out_len);
+        if (st_size == 0 || st_size > EFS2_DIAG_MAX_ITEM_READ) {
+            fprintf(stderr, "EFS2 GET(%s) invalid item size from STAT: %u\n", efs_path, st_size);
+            return -1;
+        }
+        return efs_item_get(ctx, efs_path, (size_t)st_size, out_buf, out_len);
     }
     if (EFS2_S_ISREG(st_mode)) {
         return efs_read_all_mem(ctx, efs_path, out_buf, out_len);
@@ -3062,8 +3066,8 @@ static int qmi_query_cell_status(refresh_slot_opt_t slot_opt) {
 
 static int patch_one_offload_target(const diag_ctx_t *ctx, const slot_target_t *slot,
                                     const char *backup_dir, int *changed, int *offload_updated);
-static int restore_one_target(const diag_ctx_t *ctx, const char *backup_dir,
-                              const char *bak_prefix, const char *efs_path, int *changed);
+static int restore_one_offload_target(const diag_ctx_t *ctx, const char *backup_dir,
+                                      const slot_target_t *slot, int *changed);
 
 /* T17 专用：内存模拟 EFS2 Item file (STAT/GET/PUT) Diag 后端 */
 typedef struct {
@@ -3129,8 +3133,15 @@ static int mock_item_transact(const diag_ctx_t *ctx, const uint8_t *cmd, int cmd
             memcpy(rsp_out + 12, &ack_seq, 2);
             return 14;
         }
+        /* 还原高通 MPSS 真实行为：EFS2_DIAG_GET 对 Item file 请求长度与实际大小不一致时返回 FS_ERANGE (0x22) */
+        if ((size_t)req_len != g_mock_item_st.len) {
+            int32_t nb = -1, err = EFS2_DIAG_ERANGE;
+            memcpy(rsp_out + 4, &nb, 4);
+            memcpy(rsp_out + 8, &err, 4);
+            memcpy(rsp_out + 12, &ack_seq, 2);
+            return 14;
+        }
         size_t copy_n = g_mock_item_st.len;
-        if (copy_n > req_len) copy_n = req_len;
         if ((int)(14 + copy_n) > rsp_cap) return -1;
         int32_t nb = (int32_t)copy_n, err = 0;
         memcpy(rsp_out + 4, &nb, 4);
@@ -3842,9 +3853,16 @@ static int run_self_tests(void) {
     free(it_buf);
     it_buf = NULL;
 
+    /* 超长 GET 请求（如对 1B Item 传 64）必须命中 FS_ERANGE (0x22) 失败 */
+    if (efs_item_get(&item_ctx, EFS_OFFLOAD_PATH_SLOT1, 64, &it_buf, &it_len) != -1) {
+        free(it_buf);
+        fprintf(stderr, "FAIL T17 GET oversized length ERANGE guard\n");
+        return 1;
+    }
+
     /* GET 序列号错配必须被拒 */
     g_mock_item_st.bad_get_seq = 1;
-    if (efs_item_get(&item_ctx, EFS_OFFLOAD_PATH_SLOT1, 64, &it_buf, &it_len) != -1) {
+    if (efs_item_get(&item_ctx, EFS_OFFLOAD_PATH_SLOT1, 1, &it_buf, &it_len) != -1) {
         free(it_buf);
         fprintf(stderr, "FAIL T17 GET seq mismatch guard\n");
         return 1;
@@ -3905,17 +3923,55 @@ static int run_self_tests(void) {
         fprintf(stderr, "FAIL T17 patch_one_offload_target idempotency\n");
         return 1;
     }
-    /* 还原备份回 0x00 并校验保持 0160777/1B */
-    int t17_rest = 0;
-    if (restore_one_target(&item_ctx, bak_dir, ALL_SLOTS[1].offload_backup_prefix,
-                           ALL_SLOTS[1].offload_path, &t17_rest) != 0 ||
-        t17_rest != 1 || g_mock_item_st.data[0] != 0x00U ||
-        g_mock_item_st.len != 1 || g_mock_item_st.mode != 0160777U) {
-        fprintf(stderr, "FAIL T17 restore_one_target 0x02->0x00\n");
-        return 1;
-    }
+    /* 损坏的 2 字节原件备份必须被 restore_one_offload_target 拒绝且不改动目标 */
     char t17_bak_file[512];
     snprintf(t17_bak_file, sizeof(t17_bak_file), "%s/slot1_offload_orig.bin", bak_dir);
+    uint8_t bad_bak2[2] = { 0x00U, 0x00U };
+    if (write_local_file(t17_bak_file, bad_bak2, 2) != 0) {
+        fprintf(stderr, "FAIL T17 write 2B bad backup\n");
+        return 1;
+    }
+    int t17_bad_rest = 0;
+    if (restore_one_offload_target(&item_ctx, bak_dir, &ALL_SLOTS[1], &t17_bad_rest) == 0 ||
+        t17_bad_rest != 0 || g_mock_item_st.len != 1 || g_mock_item_st.data[0] != 0x02U) {
+        fprintf(stderr, "FAIL T17 reject 2B offload backup\n");
+        return 1;
+    }
+
+    /* 非 0x00 的 1 字节原件备份必须被拒绝 */
+    uint8_t bad_bak_nz = 0x02U;
+    if (write_local_file(t17_bak_file, &bad_bak_nz, 1) != 0) {
+        fprintf(stderr, "FAIL T17 write non-zero bad backup\n");
+        return 1;
+    }
+    if (restore_one_offload_target(&item_ctx, bak_dir, &ALL_SLOTS[1], &t17_bad_rest) == 0 ||
+        t17_bad_rest != 0 || g_mock_item_st.data[0] != 0x02U) {
+        fprintf(stderr, "FAIL T17 reject non-zero offload backup\n");
+        return 1;
+    }
+
+    /* 恢复合法 1 字节 0x00 备份；若目标 EFS 长度非 1B 必须拒绝 */
+    uint8_t good_bak = 0x00U;
+    if (write_local_file(t17_bak_file, &good_bak, 1) != 0) {
+        fprintf(stderr, "FAIL T17 write valid 1B backup\n");
+        return 1;
+    }
+    g_mock_item_st.len = 2;
+    if (restore_one_offload_target(&item_ctx, bak_dir, &ALL_SLOTS[1], &t17_bad_rest) == 0 ||
+        t17_bad_rest != 0) {
+        fprintf(stderr, "FAIL T17 reject non-1B target during offload restore\n");
+        return 1;
+    }
+    g_mock_item_st.len = 1;
+
+    /* 合法 1 字节 0x00 备份还原 1 字节 0x02 Item 并校验保持 0160777/1B */
+    int t17_rest = 0;
+    if (restore_one_offload_target(&item_ctx, bak_dir, &ALL_SLOTS[1], &t17_rest) != 0 ||
+        t17_rest != 1 || g_mock_item_st.data[0] != 0x00U ||
+        g_mock_item_st.len != 1 || g_mock_item_st.mode != 0160777U) {
+        fprintf(stderr, "FAIL T17 restore_one_offload_target 0x02->0x00\n");
+        return 1;
+    }
     unlink(t17_bak_file);
     rmdir(bak_dir);
 
@@ -4205,6 +4261,55 @@ static int restore_one_target(const diag_ctx_t *ctx, const char *backup_dir,
         return -1;
     }
     printf("RESTORED %s <- %s (%zu bytes, mode=0%o)\n", efs_path, orig_path, bak_len, m);
+    free(bak);
+    (*changed)++;
+    return 0;
+}
+
+/* 专用于 NV 70315 (wlan_offload_config) 的强校验还原入口：
+ * 要求本地原件严格为 1 字节 0x00，且 EFS 目标为 1 字节的 S_IFITM（或兼容的 S_IFREG），防止损坏备份改写 Item 长度。 */
+static int restore_one_offload_target(const diag_ctx_t *ctx, const char *backup_dir,
+                                      const slot_target_t *slot, int *changed) {
+    char orig_path[512];
+    snprintf(orig_path, sizeof(orig_path), "%s/%s_orig.bin", backup_dir, slot->offload_backup_prefix);
+    uint8_t *bak = NULL;
+    size_t bak_len = 0;
+    if (read_local_file(orig_path, &bak, &bak_len) != 0) {
+        printf("%s: SKIP restore (no backup at %s)\n", slot->offload_backup_prefix, orig_path);
+        return 0;
+    }
+    if (bak_len != 1 || bak[0] != EFS2_OFFLOAD_VAL_DISABLED) {
+        fprintf(stderr, "REFUSED: %s 备份原件校验失败 (%s len=%zu val=0x%02x, 预期 1B 0x00)\n",
+                slot->offload_backup_prefix, orig_path, bak_len, bak_len > 0 ? bak[0] : 0U);
+        free(bak);
+        return -1;
+    }
+    uint32_t m = 0, sz = 0;
+    int sr = efs_stat(ctx, slot->offload_path, &m, &sz);
+    if (sr == -2) {
+        printf("%s (%s): SKIP restore (target not found in EFS)\n",
+               slot->offload_backup_prefix, slot->offload_path);
+        free(bak);
+        return 0;
+    }
+    if (sr != 0) {
+        fprintf(stderr, "%s (%s): STAT_ERROR during restore\n",
+                slot->offload_backup_prefix, slot->offload_path);
+        free(bak);
+        return -1;
+    }
+    if (sz != 1 || (!EFS2_S_ISITM(m) && !EFS2_S_ISREG(m))) {
+        fprintf(stderr, "REFUSED: %s (%s) 目标属性不符预期 (mode=0%o size=%u, 预期 1B Item/Reg)\n",
+                slot->offload_backup_prefix, slot->offload_path, m, sz);
+        free(bak);
+        return -1;
+    }
+    if (efs_write_auto_and_verify(ctx, slot->offload_path, bak, 1) != 0) {
+        free(bak);
+        return -1;
+    }
+    printf("RESTORED %s <- %s (1 bytes, mode=0%o val=0x%02x)\n",
+           slot->offload_path, orig_path, m, bak[0]);
     free(bak);
     (*changed)++;
     return 0;
@@ -4586,7 +4691,7 @@ int main(int argc, char **argv) {
                 rc = 1;
                 if (g_cmd_timed_out) break;
             }
-            if (restore_one_target(&ctx, backup_dir, slots[i].offload_backup_prefix, slots[i].offload_path, &changed) != 0) {
+            if (restore_one_offload_target(&ctx, backup_dir, &slots[i], &changed) != 0) {
                 rc = 1;
                 if (g_cmd_timed_out) break;
             }

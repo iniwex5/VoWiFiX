@@ -81,9 +81,9 @@ flowchart TB
 ### 1. 安装模块与插件
 
 1. 从 Releases 下载（或自行构建）：
-   - `VoWiFiX-v1.0.12.zip`（**一体化 Root 模块**，模块 ID：`vowifix`，已内置配套控制台与 LSPosed 模块 APK）
-   - `VoWiFiX-LSPosed-v1.0.12.apk`（独立 APK 备选，仅在少数定制系统拦截安装期 `pm install` 时手动安装）
-2. 在 **KernelSU / APatch / Magisk** 管理器中刷入 `VoWiFiX-v1.0.12.zip`：
+   - `VoWiFiX-v1.0.13.zip`（**一体化 Root 模块**，模块 ID：`vowifix`，已内置配套控制台与 LSPosed 模块 APK）
+   - `VoWiFiX-LSPosed-v1.0.13.apk`（独立 APK 备选，仅在少数定制系统拦截安装期 `pm install` 时手动安装）
+2. 在 **KernelSU / APatch / Magisk** 管理器中刷入 `VoWiFiX-v1.0.13.zip`：
    - 开机态刷入时，安装脚本会通过 `pm install` 流式自动安装或无感覆盖升级 `VoWiFiX` APK（保留原有 Root 授权与 LSPosed 作用域，跳过同版本/降级安装且遇到签名不一致时不强行卸载）；
    - Recovery 环境刷入时，将在首次开机后由 `service.sh` 自动补装；
    - 若曾安装旧版 `vowifi_carrier_bypass`，安装脚本会自动从 `/data/adb/vowifi_efs_backup/` 无损迁移历史备份与日志至 `/data/adb/vowifix/`。

@@ -1,6 +1,6 @@
 id=vowifix
 name=VoWiFiX
-version=v1.0.12
-versionCode=112
+version=v1.0.13
+versionCode=113
 author=iniwex
 description=VoWiFiX 原生 VoWiFi 全栈增强模块（KSU/APatch/Magisk，内置控制台与 LSPosed 模块自动安装）：IMS 能力解锁、双后端 Diag 跨运营商双卡 EFS 合并与切卡自适应。
