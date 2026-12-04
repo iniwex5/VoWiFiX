@@ -53,12 +53,23 @@
 #define EFS2_DIAG_READ 0x04
 #define EFS2_DIAG_WRITE 0x05
 #define EFS2_DIAG_STAT 0x0F
+#define EFS2_DIAG_PUT 0x26
+#define EFS2_DIAG_GET 0x27
 #define EFS2_DIAG_SYNC_NO_WAIT 0x30
 #define EFS2_DIAG_GET_SYNC_STATUS 0x31
 
 #define EFS2_DIAG_ENOENT 2
 #define EFS2_DIAG_OPEN_WRONLY_TRUNC 0x0201
 #define EFS2_DEFAULT_MODE 0644
+#define EFS2_O_CREAT 0100U
+#define EFS2_S_IFMT 0170000U
+#define EFS2_S_IFREG 0100000U
+#define EFS2_S_IFITM 0160000U
+#define EFS2_S_ISREG(m) (((m) & EFS2_S_IFMT) == EFS2_S_IFREG)
+#define EFS2_S_ISITM(m) (((m) & EFS2_S_IFMT) == EFS2_S_IFITM)
+#define EFS2_DIAG_MAX_ITEM_READ 1024U
+#define EFS2_OFFLOAD_VAL_DISABLED 0x00U
+#define EFS2_OFFLOAD_VAL_IWLAN_S2B 0x02U
 
 /* 双卡写入路径严格白名单 */
 #define EFS_PATH_SLOT0 "/efsprofiles/overideconfig"
@@ -67,6 +78,8 @@
 #define EFS_SE_PATH_SLOT1 "/nv/item_files/ims/qp_ims_service_enablement_config_Subscription01"
 #define EFS_S2B_PATH_SLOT0 "/data/iwlan_s2b_config.xml"
 #define EFS_S2B_PATH_SLOT1 "/data/iwlan_s2b_config.xml_Subscription01"
+#define EFS_OFFLOAD_PATH_SLOT0 "/nv/item_files/data/wlan_config/wlan_offload_config"
+#define EFS_OFFLOAD_PATH_SLOT1 "/nv/item_files/data/wlan_config/wlan_offload_config_Subscription01"
 #define DEFAULT_BACKUP_DIR "/data/adb/vowifix"
 #define DEFAULT_LOCK_PATH "/data/adb/vowifix/diag.lock"
 #define DEFAULT_BACKEND_CONF "/data/adb/vowifix/backend.conf"
@@ -164,6 +177,8 @@ typedef struct {
     const char *se_backup_prefix;
     const char *s2b_path;
     const char *s2b_backup_prefix;
+    const char *offload_path;
+    const char *offload_backup_prefix;
 } slot_target_t;
 
 typedef struct {
@@ -190,8 +205,20 @@ static const ini_patch_entry_t UNIVERSAL_PATCHES[] = {
 };
 
 static const slot_target_t ALL_SLOTS[] = {
-    { "slot0", EFS_PATH_SLOT0, EFS_SE_PATH_SLOT0, "slot0_se", EFS_S2B_PATH_SLOT0, "slot0_s2b" },
-    { "slot1", EFS_PATH_SLOT1, EFS_SE_PATH_SLOT1, "slot1_se", EFS_S2B_PATH_SLOT1, "slot1_s2b" },
+    {
+        "slot0",
+        EFS_PATH_SLOT0,
+        EFS_SE_PATH_SLOT0, "slot0_se",
+        EFS_S2B_PATH_SLOT0, "slot0_s2b",
+        EFS_OFFLOAD_PATH_SLOT0, "slot0_offload"
+    },
+    {
+        "slot1",
+        EFS_PATH_SLOT1,
+        EFS_SE_PATH_SLOT1, "slot1_se",
+        EFS_S2B_PATH_SLOT1, "slot1_s2b",
+        EFS_OFFLOAD_PATH_SLOT1, "slot1_offload"
+    },
 };
 
 typedef struct diag_ctx {
@@ -1195,7 +1222,9 @@ static int is_allowed_write_path(const char *efs_path) {
            strcmp(efs_path, EFS_SE_PATH_SLOT0) == 0 ||
            strcmp(efs_path, EFS_SE_PATH_SLOT1) == 0 ||
            strcmp(efs_path, EFS_S2B_PATH_SLOT0) == 0 ||
-           strcmp(efs_path, EFS_S2B_PATH_SLOT1) == 0;
+           strcmp(efs_path, EFS_S2B_PATH_SLOT1) == 0 ||
+           strcmp(efs_path, EFS_OFFLOAD_PATH_SLOT0) == 0 ||
+           strcmp(efs_path, EFS_OFFLOAD_PATH_SLOT1) == 0;
 }
 
 /* 查询 EFS 文件属性；成功返回 0，不存在返回 -2 (diag_errno=ENOENT)，其他错误返回 -1 */
@@ -1377,6 +1406,202 @@ write_done:
     free(verify_buf);
     g_efs_write_critical = 0;
     return res;
+}
+
+static uint16_t g_efs_item_seq = 1;
+
+static uint16_t next_efs_item_seq(void) {
+    uint16_t seq = g_efs_item_seq++;
+    if (g_efs_item_seq == 0) g_efs_item_seq = 1;
+    return seq;
+}
+
+/* 使用 EFS2_DIAG_GET (0x27) 读取 EFS2 Item file（mode=0160xxx）；
+ * 成功返回 0，不存在返回 -2 (ENOENT)，协议/通信错误返回 -1。 */
+static int efs_item_get(const diag_ctx_t *ctx, const char *efs_path, size_t max_len,
+                        uint8_t **out_buf, size_t *out_len) {
+    if (!ctx || !efs_path || !out_buf || !out_len) return -1;
+    if (max_len == 0 || max_len > EFS2_DIAG_MAX_ITEM_READ) {
+        max_len = EFS2_DIAG_MAX_ITEM_READ;
+    }
+
+    size_t plen = strlen(efs_path) + 1;
+    uint8_t body[1024];
+    uint8_t rsp[2048];
+    if (10 + plen > sizeof(body)) return -1;
+
+    uint32_t req_data_len = (uint32_t)max_len;
+    uint32_t req_path_len = (uint32_t)plen;
+    uint16_t seq = next_efs_item_seq();
+    memcpy(body, &req_data_len, 4);
+    memcpy(body + 4, &req_path_len, 4);
+    memcpy(body + 8, &seq, 2);
+    memcpy(body + 10, efs_path, plen);
+
+    int r = send_efs_cmd(ctx, EFS2_DIAG_GET, body, (int)(10 + plen), rsp, (int)sizeof(rsp));
+    if (r < 14) return -1;
+    if (rsp[0] != DIAG_SUBSYS_CMD || rsp[1] != DIAG_SUBSYS_FS ||
+        rsp[2] != EFS2_DIAG_GET || rsp[3] != 0x00) {
+        return -1;
+    }
+
+    int32_t num_bytes = -1;
+    int32_t diag_errno = -1;
+    uint16_t rsp_seq = 0;
+    memcpy(&num_bytes, rsp + 4, 4);
+    memcpy(&diag_errno, rsp + 8, 4);
+    memcpy(&rsp_seq, rsp + 12, 2);
+    if (rsp_seq != seq) {
+        fprintf(stderr, "EFS2 GET(%s) seq mismatch: got=%u expected=%u\n",
+                efs_path, (unsigned)rsp_seq, (unsigned)seq);
+        return -1;
+    }
+    if (diag_errno != 0) {
+        if (diag_errno == EFS2_DIAG_ENOENT) return -2;
+        fprintf(stderr, "EFS2 GET(%s) failed: efs_errno=0x%x\n",
+                efs_path, (unsigned int)diag_errno);
+        return -1;
+    }
+    if (num_bytes < 0 || (size_t)num_bytes > max_len || 14 + num_bytes > r) {
+        fprintf(stderr, "EFS2 GET(%s) invalid length: num_bytes=%d rsp_len=%d\n",
+                efs_path, num_bytes, r);
+        return -1;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)num_bytes + 1);
+    if (!buf) return -1;
+    if (num_bytes > 0) memcpy(buf, rsp + 14, (size_t)num_bytes);
+    buf[num_bytes] = '\0';
+    *out_buf = buf;
+    *out_len = (size_t)num_bytes;
+    return 0;
+}
+
+/* 向白名单内的已存在 EFS2 Item file 执行 EFS2_DIAG_PUT (0x26) 写入，并强制 STAT 类型与 GET 回读校验 */
+static int efs_item_put_and_verify(const diag_ctx_t *ctx, const char *efs_path,
+                                   const uint8_t *data, size_t len) {
+    if (!is_allowed_write_path(efs_path)) {
+        fprintf(stderr, "REFUSED: %s 不在允许写入的白名单路径内\n", efs_path);
+        return -1;
+    }
+    if (!data || len == 0 || len > EFS2_DIAG_MAX_ITEM_READ) {
+        fprintf(stderr, "REFUSED: Item file 写入长度异常 (%zu bytes)\n", len);
+        return -1;
+    }
+
+    size_t plen = strlen(efs_path) + 1;
+    if (10 + len + plen > 1536) return -1;
+
+    int res = -1;
+    uint8_t *verify_buf = NULL;
+    size_t verify_len = 0;
+
+    /* 写入与校验临界区：禁用外层短时限中途打断 */
+    g_efs_write_critical = 1;
+
+    uint32_t pre_mode = 0, pre_size = 0;
+    if (efs_stat(ctx, efs_path, &pre_mode, &pre_size) != 0 || !EFS2_S_ISITM(pre_mode)) {
+        fprintf(stderr, "REFUSED: %s 不是已存在的 EFS2 Item file (mode=0%o)\n",
+                efs_path, pre_mode);
+        goto item_put_done;
+    }
+
+    uint8_t body[1536];
+    uint8_t rsp[256];
+    uint32_t req_data_len = (uint32_t)len;
+    uint32_t req_flags = EFS2_O_CREAT;
+    uint16_t seq = next_efs_item_seq();
+    memcpy(body, &req_data_len, 4);
+    memcpy(body + 4, &req_flags, 4);
+    memcpy(body + 8, &seq, 2);
+    memcpy(body + 10, data, len);
+    memcpy(body + 10 + len, efs_path, plen);
+
+    int r = send_efs_cmd(ctx, EFS2_DIAG_PUT, body, (int)(10 + len + plen), rsp, (int)sizeof(rsp));
+    if (r < 10) {
+        fprintf(stderr, "EFS2 PUT(%s) short response: len=%d\n", efs_path, r);
+        goto item_put_done;
+    }
+    if (rsp[0] != DIAG_SUBSYS_CMD || rsp[1] != DIAG_SUBSYS_FS ||
+        rsp[2] != EFS2_DIAG_PUT || rsp[3] != 0x00) {
+        fprintf(stderr, "EFS2 PUT(%s) unexpected header: %02x %02x %02x %02x\n",
+                efs_path, rsp[0], rsp[1], rsp[2], rsp[3]);
+        goto item_put_done;
+    }
+
+    uint16_t rsp_seq = 0;
+    int32_t diag_errno = -1;
+    memcpy(&rsp_seq, rsp + 4, 2);
+    memcpy(&diag_errno, rsp + 6, 4);
+    if (rsp_seq != seq || diag_errno != 0) {
+        fprintf(stderr, "EFS2 PUT(%s) failed: seq=%u/%u errno=0x%x\n",
+                efs_path, (unsigned)rsp_seq, (unsigned)seq, (unsigned int)diag_errno);
+        goto item_put_done;
+    }
+
+    uint32_t st_mode = 0, st_size = 0;
+    if (efs_stat(ctx, efs_path, &st_mode, &st_size) != 0 ||
+        !EFS2_S_ISITM(st_mode) || (size_t)st_size != len) {
+        fprintf(stderr, "VERIFY FAILED: STAT %s mode=0%o size=%u != expected=%zu\n",
+                efs_path, st_mode, st_size, len);
+        goto item_put_done;
+    }
+
+    size_t read_cap = (len < 64) ? 64 : len;
+    if (efs_item_get(ctx, efs_path, read_cap, &verify_buf, &verify_len) != 0 ||
+        verify_len != len || memcmp(verify_buf, data, len) != 0) {
+        fprintf(stderr, "VERIFY FAILED: item read-back mismatch on %s\n", efs_path);
+        goto item_put_done;
+    }
+
+    printf("VERIFY PASSED: %s (%zu bytes, item mode=0%o)\n", efs_path, len, st_mode);
+    res = 0;
+
+item_put_done:
+    free(verify_buf);
+    g_efs_write_critical = 0;
+    return res;
+}
+
+/* 按 STAT 返回的文件类型自动分派读取（Item file 走 EFS2_DIAG_GET，普通文件走 OPEN/READ/CLOSE） */
+static int efs_read_auto(const diag_ctx_t *ctx, const char *efs_path,
+                         uint8_t **out_buf, size_t *out_len, uint32_t *out_mode) {
+    uint32_t st_mode = 0, st_size = 0;
+    int sr = efs_stat(ctx, efs_path, &st_mode, &st_size);
+    if (sr != 0) return sr;
+    if (out_mode) *out_mode = st_mode;
+    if (EFS2_S_ISITM(st_mode)) {
+        size_t req_len = (st_size > 0 && st_size <= EFS2_DIAG_MAX_ITEM_READ) ? (size_t)st_size : 64U;
+        return efs_item_get(ctx, efs_path, req_len, out_buf, out_len);
+    }
+    if (EFS2_S_ISREG(st_mode)) {
+        return efs_read_all_mem(ctx, efs_path, out_buf, out_len);
+    }
+    fprintf(stderr, "UNSUPPORTED EFS file type for %s: mode=0%o\n", efs_path, st_mode);
+    return -1;
+}
+
+/* 按 STAT 返回的现有文件类型自动分派写入与回读校验，严禁改变文件类型或新建不存在节点 */
+static int efs_write_auto_and_verify(const diag_ctx_t *ctx, const char *efs_path,
+                                     const uint8_t *data, size_t len) {
+    if (!is_allowed_write_path(efs_path)) {
+        fprintf(stderr, "REFUSED: %s 不在允许写入的白名单路径内\n", efs_path);
+        return -1;
+    }
+    uint32_t st_mode = 0, st_size = 0;
+    int sr = efs_stat(ctx, efs_path, &st_mode, &st_size);
+    if (sr != 0) {
+        fprintf(stderr, "REFUSED: 目标 %s 不存在或 STAT 失败 (rc=%d)\n", efs_path, sr);
+        return -1;
+    }
+    if (EFS2_S_ISITM(st_mode)) {
+        return efs_item_put_and_verify(ctx, efs_path, data, len);
+    }
+    if (EFS2_S_ISREG(st_mode)) {
+        return efs_write_and_verify(ctx, efs_path, data, len);
+    }
+    fprintf(stderr, "REFUSED: 目标 %s 类型不支持写入 (mode=0%o)\n", efs_path, st_mode);
+    return -1;
 }
 
 /* 发起 EFS2_DIAG_SYNC_NO_WAIT 并等待 EFS_SYNC_COMPLETE=1 落盘 */
@@ -1885,6 +2110,25 @@ static int se_apply_patch(uint8_t *buf, size_t len) {
         mods++;
     }
     return mods;
+}
+
+/* ===================== wlan_offload_config (NV 70315) IWLAN S2b 分流解锁 ===================== */
+
+typedef enum {
+    OFFLOAD_STATE_INVALID_LEN = 0,
+    OFFLOAD_STATE_ALREADY_ENABLED = 1, /* 0x02 (IWLAN_S2B) */
+    OFFLOAD_STATE_NEEDS_PATCH = 2,     /* 0x00 (DISABLED -> 0x02) */
+    OFFLOAD_STATE_OTHER_NONZERO = 3    /* 其他非零值原样保留，不盲目覆盖 */
+} offload_state_t;
+
+/* 检查 1 字节 wlan_offload_config (NV 70315) 状态：仅 0x00 需要解锁为 0x02 */
+static offload_state_t offload_inspect(const uint8_t *buf, size_t len, uint8_t *out_val) {
+    if (!buf || len != 1) return OFFLOAD_STATE_INVALID_LEN;
+    uint8_t v = buf[0];
+    if (out_val) *out_val = v;
+    if (v == EFS2_OFFLOAD_VAL_IWLAN_S2B) return OFFLOAD_STATE_ALREADY_ENABLED;
+    if (v == EFS2_OFFLOAD_VAL_DISABLED) return OFFLOAD_STATE_NEEDS_PATCH;
+    return OFFLOAD_STATE_OTHER_NONZERO;
 }
 
 /* ===================== iwlan_s2b_config.xml 静态 ePDG FQDN 定点解锁 ===================== */
@@ -2816,6 +3060,130 @@ static int qmi_query_cell_status(refresh_slot_opt_t slot_opt) {
     return (rc0 == 0 && rc1 == 0) ? 0 : -1;
 }
 
+static int patch_one_offload_target(const diag_ctx_t *ctx, const slot_target_t *slot,
+                                    const char *backup_dir, int *changed, int *offload_updated);
+static int restore_one_target(const diag_ctx_t *ctx, const char *backup_dir,
+                              const char *bak_prefix, const char *efs_path, int *changed);
+
+/* T17 专用：内存模拟 EFS2 Item file (STAT/GET/PUT) Diag 后端 */
+typedef struct {
+    char path[256];
+    uint32_t mode;
+    uint8_t data[64];
+    size_t len;
+    int exists;
+    int bad_get_seq;
+    int bad_put_seq;
+    int put_errno;
+    int stat_calls;
+    int get_calls;
+    int put_calls;
+} mock_efs_item_state_t;
+
+static mock_efs_item_state_t g_mock_item_st;
+
+static int mock_item_transact(const diag_ctx_t *ctx, const uint8_t *cmd, int cmd_len,
+                              uint8_t *rsp_out, int rsp_cap, int timeout_ms) {
+    (void)ctx;
+    (void)timeout_ms;
+    if (!cmd || cmd_len < 4 || cmd[0] != DIAG_SUBSYS_CMD || cmd[1] != DIAG_SUBSYS_FS) return -1;
+    uint8_t sub = cmd[2];
+
+    if (sub == EFS2_DIAG_STAT) {
+        g_mock_item_st.stat_calls++;
+        const char *p = (const char *)(cmd + 4);
+        if (rsp_cap < 16) return -1;
+        rsp_out[0] = DIAG_SUBSYS_CMD;
+        rsp_out[1] = DIAG_SUBSYS_FS;
+        rsp_out[2] = EFS2_DIAG_STAT;
+        rsp_out[3] = 0x00;
+        int32_t err = (g_mock_item_st.exists && strcmp(p, g_mock_item_st.path) == 0) ? 0 : EFS2_DIAG_ENOENT;
+        uint32_t m = (err == 0) ? g_mock_item_st.mode : 0U;
+        uint32_t sz = (err == 0) ? (uint32_t)g_mock_item_st.len : 0U;
+        memcpy(rsp_out + 4, &err, 4);
+        memcpy(rsp_out + 8, &m, 4);
+        memcpy(rsp_out + 12, &sz, 4);
+        return 16;
+    }
+
+    if (sub == EFS2_DIAG_GET) {
+        g_mock_item_st.get_calls++;
+        if (cmd_len < 15) return -1;
+        uint32_t req_len = 0, req_plen = 0;
+        uint16_t seq = 0;
+        memcpy(&req_len, cmd + 4, 4);
+        memcpy(&req_plen, cmd + 8, 4);
+        memcpy(&seq, cmd + 12, 2);
+        const char *p = (const char *)(cmd + 14);
+        if ((size_t)req_plen != strlen(p) + 1) return -1;
+
+        rsp_out[0] = DIAG_SUBSYS_CMD;
+        rsp_out[1] = DIAG_SUBSYS_FS;
+        rsp_out[2] = EFS2_DIAG_GET;
+        rsp_out[3] = 0x00;
+        uint16_t ack_seq = g_mock_item_st.bad_get_seq ? (uint16_t)(seq + 1) : seq;
+        if (!g_mock_item_st.exists || strcmp(p, g_mock_item_st.path) != 0) {
+            int32_t nb = -1, err = EFS2_DIAG_ENOENT;
+            memcpy(rsp_out + 4, &nb, 4);
+            memcpy(rsp_out + 8, &err, 4);
+            memcpy(rsp_out + 12, &ack_seq, 2);
+            return 14;
+        }
+        size_t copy_n = g_mock_item_st.len;
+        if (copy_n > req_len) copy_n = req_len;
+        if ((int)(14 + copy_n) > rsp_cap) return -1;
+        int32_t nb = (int32_t)copy_n, err = 0;
+        memcpy(rsp_out + 4, &nb, 4);
+        memcpy(rsp_out + 8, &err, 4);
+        memcpy(rsp_out + 12, &ack_seq, 2);
+        if (copy_n > 0) memcpy(rsp_out + 14, g_mock_item_st.data, copy_n);
+        return (int)(14 + copy_n);
+    }
+
+    if (sub == EFS2_DIAG_PUT) {
+        g_mock_item_st.put_calls++;
+        if (cmd_len < 16 || rsp_cap < 10) return -1;
+        uint32_t dlen = 0, flags = 0;
+        uint16_t seq = 0;
+        memcpy(&dlen, cmd + 4, 4);
+        memcpy(&flags, cmd + 8, 4);
+        memcpy(&seq, cmd + 12, 2);
+        if (flags != EFS2_O_CREAT || dlen > sizeof(g_mock_item_st.data) || 14 + (int)dlen >= cmd_len) {
+            return -1;
+        }
+        const uint8_t *payload = cmd + 14;
+        const char *p = (const char *)(cmd + 14 + dlen);
+        rsp_out[0] = DIAG_SUBSYS_CMD;
+        rsp_out[1] = DIAG_SUBSYS_FS;
+        rsp_out[2] = EFS2_DIAG_PUT;
+        rsp_out[3] = 0x00;
+        uint16_t ack_seq = g_mock_item_st.bad_put_seq ? (uint16_t)(seq + 1) : seq;
+        int32_t err = g_mock_item_st.put_errno;
+        if (err == 0 && (!g_mock_item_st.exists || strcmp(p, g_mock_item_st.path) != 0 ||
+                         !EFS2_S_ISITM(g_mock_item_st.mode))) {
+            err = EFS2_DIAG_ENOENT;
+        }
+        if (err == 0) {
+            memcpy(g_mock_item_st.data, payload, dlen);
+            g_mock_item_st.len = dlen;
+        }
+        memcpy(rsp_out + 4, &ack_seq, 2);
+        memcpy(rsp_out + 6, &err, 4);
+        return 10;
+    }
+
+    return -1;
+}
+
+static const diag_transport_ops_t MOCK_ITEM_OPS = {
+    "mock-item",
+    DIAG_BACKEND_DIAGCHAR,
+    NULL,
+    NULL,
+    mock_item_transact,
+    NULL
+};
+
 static int run_self_tests(void) {
     const ini_patch_entry_t *entries = UNIVERSAL_PATCHES;
     size_t nentries = sizeof(UNIVERSAL_PATCHES) / sizeof(UNIVERSAL_PATCHES[0]);
@@ -3450,7 +3818,129 @@ static int run_self_tests(void) {
         return 1;
     }
 
-    printf("SELF-TEST PASSED: all 16 INI/SE/S2B merge, diagchar ABI/SIGALRM/lock, diag-router & QMI VS/NAS cases OK\n");
+    /* 用例 17：EFS2 Item file (GET 0x27 / PUT 0x26) 协议编解码、序列号/errno 校验与 patch/restore 闭环 */
+    memset(&g_mock_item_st, 0, sizeof(g_mock_item_st));
+    snprintf(g_mock_item_st.path, sizeof(g_mock_item_st.path), "%s", EFS_OFFLOAD_PATH_SLOT1);
+    g_mock_item_st.mode = 0160777U;
+    g_mock_item_st.data[0] = 0x00U;
+    g_mock_item_st.len = 1;
+    g_mock_item_st.exists = 1;
+
+    diag_ctx_t item_ctx;
+    memset(&item_ctx, 0, sizeof(item_ctx));
+    item_ctx.ops = &MOCK_ITEM_OPS;
+
+    uint8_t *it_buf = NULL;
+    size_t it_len = 0;
+    uint32_t it_mode = 0;
+    if (efs_read_auto(&item_ctx, EFS_OFFLOAD_PATH_SLOT1, &it_buf, &it_len, &it_mode) != 0 ||
+        it_len != 1 || it_buf[0] != 0x00U || !EFS2_S_ISITM(it_mode)) {
+        free(it_buf);
+        fprintf(stderr, "FAIL T17 efs_read_auto item read\n");
+        return 1;
+    }
+    free(it_buf);
+    it_buf = NULL;
+
+    /* GET 序列号错配必须被拒 */
+    g_mock_item_st.bad_get_seq = 1;
+    if (efs_item_get(&item_ctx, EFS_OFFLOAD_PATH_SLOT1, 64, &it_buf, &it_len) != -1) {
+        free(it_buf);
+        fprintf(stderr, "FAIL T17 GET seq mismatch guard\n");
+        return 1;
+    }
+    g_mock_item_st.bad_get_seq = 0;
+
+    /* 不存在的 Item file 必须返回 -2 (ENOENT) */
+    if (efs_read_auto(&item_ctx, EFS_OFFLOAD_PATH_SLOT0, &it_buf, &it_len, &it_mode) != -2) {
+        free(it_buf);
+        fprintf(stderr, "FAIL T17 ENOENT guard\n");
+        return 1;
+    }
+
+    /* PUT 序列号错配与非零 errno 必须被拒，且不得篡改原值 */
+    uint8_t put_v = 0x02U;
+    g_mock_item_st.bad_put_seq = 1;
+    if (efs_item_put_and_verify(&item_ctx, EFS_OFFLOAD_PATH_SLOT1, &put_v, 1) == 0) {
+        fprintf(stderr, "FAIL T17 PUT seq mismatch guard\n");
+        return 1;
+    }
+    g_mock_item_st.bad_put_seq = 0;
+    g_mock_item_st.data[0] = 0x00U;
+
+    g_mock_item_st.put_errno = 13; /* EACCES */
+    if (efs_item_put_and_verify(&item_ctx, EFS_OFFLOAD_PATH_SLOT1, &put_v, 1) == 0 ||
+        g_mock_item_st.data[0] != 0x00U) {
+        fprintf(stderr, "FAIL T17 PUT errno guard\n");
+        return 1;
+    }
+    g_mock_item_st.put_errno = 0;
+
+    /* 非 Item file (S_IFREG) 严禁直接走 efs_item_put_and_verify */
+    g_mock_item_st.mode = 0100644U;
+    if (efs_item_put_and_verify(&item_ctx, EFS_OFFLOAD_PATH_SLOT1, &put_v, 1) == 0) {
+        fprintf(stderr, "FAIL T17 non-item S_IFREG rejected by item_put\n");
+        return 1;
+    }
+    g_mock_item_st.mode = 0160777U;
+
+    /* patch_one_offload_target -> 幂等 -> restore_one_target 全链路闭环校验 */
+    char bak_dir_tpl[] = "/tmp/vowifix_t17_XXXXXX";
+    char *bak_dir = mkdtemp(bak_dir_tpl);
+    if (!bak_dir) {
+        fprintf(stderr, "FAIL T17 mkdtemp\n");
+        return 1;
+    }
+    int t17_chg = 0, t17_of_chg = 0;
+    if (patch_one_offload_target(&item_ctx, &ALL_SLOTS[1], bak_dir, &t17_chg, &t17_of_chg) != 0 ||
+        t17_chg != 1 || t17_of_chg != 1 || g_mock_item_st.data[0] != 0x02U ||
+        g_mock_item_st.len != 1 || g_mock_item_st.mode != 0160777U) {
+        fprintf(stderr, "FAIL T17 patch_one_offload_target 0x00->0x02\n");
+        return 1;
+    }
+    /* 二次 patch 幂等跳过 */
+    int t17_chg2 = 0, t17_of_chg2 = 0;
+    if (patch_one_offload_target(&item_ctx, &ALL_SLOTS[1], bak_dir, &t17_chg2, &t17_of_chg2) != 0 ||
+        t17_chg2 != 0 || t17_of_chg2 != 0 || g_mock_item_st.data[0] != 0x02U) {
+        fprintf(stderr, "FAIL T17 patch_one_offload_target idempotency\n");
+        return 1;
+    }
+    /* 还原备份回 0x00 并校验保持 0160777/1B */
+    int t17_rest = 0;
+    if (restore_one_target(&item_ctx, bak_dir, ALL_SLOTS[1].offload_backup_prefix,
+                           ALL_SLOTS[1].offload_path, &t17_rest) != 0 ||
+        t17_rest != 1 || g_mock_item_st.data[0] != 0x00U ||
+        g_mock_item_st.len != 1 || g_mock_item_st.mode != 0160777U) {
+        fprintf(stderr, "FAIL T17 restore_one_target 0x02->0x00\n");
+        return 1;
+    }
+    char t17_bak_file[512];
+    snprintf(t17_bak_file, sizeof(t17_bak_file), "%s/slot1_offload_orig.bin", bak_dir);
+    unlink(t17_bak_file);
+    rmdir(bak_dir);
+
+    /* 用例 18：wlan_offload_config (NV 70315) 状态机判定与双卡白名单边界校验 */
+    uint8_t ov_00 = 0x00U, ov_01 = 0x01U, ov_02 = 0x02U, ov_03 = 0x03U;
+    uint8_t ov_two[2] = { 0x00U, 0x00U };
+    uint8_t ov_out = 0xFFU;
+    if (offload_inspect(&ov_00, 1, &ov_out) != OFFLOAD_STATE_NEEDS_PATCH || ov_out != 0x00U ||
+        offload_inspect(&ov_02, 1, &ov_out) != OFFLOAD_STATE_ALREADY_ENABLED || ov_out != 0x02U ||
+        offload_inspect(&ov_01, 1, &ov_out) != OFFLOAD_STATE_OTHER_NONZERO || ov_out != 0x01U ||
+        offload_inspect(&ov_03, 1, &ov_out) != OFFLOAD_STATE_OTHER_NONZERO || ov_out != 0x03U ||
+        offload_inspect(ov_two, 2, &ov_out) != OFFLOAD_STATE_INVALID_LEN ||
+        offload_inspect(&ov_00, 0, &ov_out) != OFFLOAD_STATE_INVALID_LEN) {
+        fprintf(stderr, "FAIL T18 offload_inspect state machine\n");
+        return 1;
+    }
+    if (!is_allowed_write_path(EFS_OFFLOAD_PATH_SLOT0) ||
+        !is_allowed_write_path(EFS_OFFLOAD_PATH_SLOT1) ||
+        is_allowed_write_path("/nv/item_files/data/wlan_config/wlan_offload_config_Subscription02") ||
+        is_allowed_write_path("/nv/item_files/data/wlan_config/wlan_offload_config.bak")) {
+        fprintf(stderr, "FAIL T18 offload path whitelist\n");
+        return 1;
+    }
+
+    printf("SELF-TEST PASSED: all 18 INI/SE/S2B/Offload merge, EFS2 Item PUT/GET, diagchar ABI/SIGALRM/lock, diag-router & QMI VS/NAS cases OK\n");
     return 0;
 }
 
@@ -3633,7 +4123,61 @@ static int patch_one_s2b_target(const diag_ctx_t *ctx, const slot_target_t *slot
     return 0;
 }
 
-/* 按备份前缀从本地还原单个 EFS 目标文件，成功写入返回 0，失败返回 -1 */
+/* 对单槽 wlan_offload_config (NV 70315) 执行按需解锁（仅 1B 且原值为 0x00 时改为 0x02）：返回 0 成功/跳过，-1 失败。 */
+static int patch_one_offload_target(const diag_ctx_t *ctx, const slot_target_t *slot,
+                                    const char *backup_dir, int *changed, int *offload_updated) {
+    uint8_t *orig = NULL;
+    size_t orig_len = 0;
+    uint32_t orig_mode = 0;
+    int sr = efs_read_auto(ctx, slot->offload_path, &orig, &orig_len, &orig_mode);
+    if (sr == -2) {
+        printf("%s (%s): SKIP (not found)\n", slot->offload_backup_prefix, slot->offload_path);
+        return 0;
+    }
+    if (sr != 0) {
+        fprintf(stderr, "%s (%s): READ_ERROR\n", slot->offload_backup_prefix, slot->offload_path);
+        return -1;
+    }
+
+    uint8_t cur_val = 0;
+    offload_state_t st = offload_inspect(orig, orig_len, &cur_val);
+    if (st == OFFLOAD_STATE_INVALID_LEN) {
+        printf("%s (%s): SKIP (len=%zu != 1)\n",
+               slot->offload_backup_prefix, slot->offload_path, orig_len);
+        free(orig);
+        return 0;
+    }
+    if (st == OFFLOAD_STATE_ALREADY_ENABLED) {
+        printf("%s (%s): ALREADY_PATCHED (mode=0%o val=0x%02x)\n",
+               slot->offload_backup_prefix, slot->offload_path, orig_mode, cur_val);
+        free(orig);
+        return 0;
+    }
+    if (st == OFFLOAD_STATE_OTHER_NONZERO) {
+        printf("%s (%s): SKIP_OTHER (mode=0%o val=0x%02x)\n",
+               slot->offload_backup_prefix, slot->offload_path, orig_mode, cur_val);
+        free(orig);
+        return 0;
+    }
+
+    if (backup_original_if_needed(backup_dir, slot->offload_backup_prefix, orig, orig_len) != 0) {
+        free(orig);
+        return -1;
+    }
+    free(orig);
+
+    uint8_t target = (uint8_t)EFS2_OFFLOAD_VAL_IWLAN_S2B;
+    if (efs_write_auto_and_verify(ctx, slot->offload_path, &target, 1) != 0) {
+        return -1;
+    }
+    printf("PATCHED %s -> 1 bytes (mode=0%o 0x%02x -> 0x%02x)\n",
+           slot->offload_path, orig_mode, cur_val, target);
+    (*changed)++;
+    if (offload_updated) (*offload_updated)++;
+    return 0;
+}
+
+/* 按备份前缀从本地还原单个 EFS 目标文件（自动兼容普通文件与 Item file），成功写入返回 0，失败返回 -1 */
 static int restore_one_target(const diag_ctx_t *ctx, const char *backup_dir,
                               const char *bak_prefix, const char *efs_path, int *changed) {
     char orig_path[512];
@@ -3656,11 +4200,11 @@ static int restore_one_target(const diag_ctx_t *ctx, const char *backup_dir,
         free(bak);
         return -1;
     }
-    if (efs_write_and_verify(ctx, efs_path, bak, bak_len) != 0) {
+    if (efs_write_auto_and_verify(ctx, efs_path, bak, bak_len) != 0) {
         free(bak);
         return -1;
     }
-    printf("RESTORED %s <- %s (%zu bytes)\n", efs_path, orig_path, bak_len);
+    printf("RESTORED %s <- %s (%zu bytes, mode=0%o)\n", efs_path, orig_path, bak_len, m);
     free(bak);
     (*changed)++;
     return 0;
@@ -3868,12 +4412,13 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "read") == 0 && pos_argc >= 3) {
         uint8_t *buf = NULL;
         size_t blen = 0;
-        if (efs_read_all_mem(&ctx, pos_args[1], &buf, &blen) != 0) {
+        uint32_t rmode = 0;
+        if (efs_read_auto(&ctx, pos_args[1], &buf, &blen, &rmode) != 0) {
             fprintf(stderr, "READ %s failed\n", pos_args[1]);
             rc = 1;
         } else {
             if (write_local_file(pos_args[2], buf, blen) != 0) rc = 1;
-            else printf("READ %s -> %s (%zu bytes)\n", pos_args[1], pos_args[2], blen);
+            else printf("READ %s -> %s (%zu bytes, mode=0%o)\n", pos_args[1], pos_args[2], blen, rmode);
             free(buf);
         }
     } else if (strcmp(cmd, "status") == 0) {
@@ -3889,6 +4434,7 @@ int main(int argc, char **argv) {
                 printf("%s (%s): NOT_FOUND\n", slots[i].slot_name, slots[i].efs_path);
                 printf("%s (%s): SKIP_INACTIVE\n", slots[i].se_backup_prefix, slots[i].se_path);
                 printf("%s (%s): SKIP_INACTIVE\n", slots[i].s2b_backup_prefix, slots[i].s2b_path);
+                printf("%s (%s): SKIP_INACTIVE\n", slots[i].offload_backup_prefix, slots[i].offload_path);
                 continue;
             } else if (rr != 0) {
                 printf("%s (%s): READ_ERROR\n", slots[i].slot_name, slots[i].efs_path);
@@ -3949,6 +4495,36 @@ int main(int argc, char **argv) {
                 }
             }
             free(s2b_buf);
+
+            /* 活跃卡槽同步检查 wlan_offload_config (NV 70315) IWLAN S2b 分流配置 */
+            uint8_t *of_buf = NULL;
+            size_t of_len = 0;
+            uint32_t of_mode = 0;
+            int ofr = efs_read_auto(&ctx, slots[i].offload_path, &of_buf, &of_len, &of_mode);
+            if (ofr == -2) {
+                printf("%s (%s): NOT_FOUND\n", slots[i].offload_backup_prefix, slots[i].offload_path);
+            } else if (ofr != 0) {
+                printf("%s (%s): READ_ERROR\n", slots[i].offload_backup_prefix, slots[i].offload_path);
+                rc = 1;
+                free(of_buf);
+                if (g_cmd_timed_out) break;
+                continue;
+            } else {
+                uint8_t of_val = 0;
+                offload_state_t ost = offload_inspect(of_buf, of_len, &of_val);
+                if (ost == OFFLOAD_STATE_INVALID_LEN) {
+                    printf("%s (%s): size=%zu mode=0%o status=SKIP_INVALID_LEN\n",
+                           slots[i].offload_backup_prefix, slots[i].offload_path, of_len, of_mode);
+                } else if (ost == OFFLOAD_STATE_OTHER_NONZERO) {
+                    printf("%s (%s): size=%zu mode=0%o val=0x%02x status=SKIP_OTHER\n",
+                           slots[i].offload_backup_prefix, slots[i].offload_path, of_len, of_mode, of_val);
+                } else {
+                    printf("%s (%s): size=%zu mode=0%o val=0x%02x status=%s\n",
+                           slots[i].offload_backup_prefix, slots[i].offload_path, of_len, of_mode, of_val,
+                           (ost == OFFLOAD_STATE_ALREADY_ENABLED) ? "ALREADY_PATCHED" : "UNPATCHED");
+                }
+            }
+            free(of_buf);
         }
     } else if (strcmp(cmd, "patch") == 0) {
         const slot_target_t *slots = NULL;
@@ -3957,6 +4533,7 @@ int main(int argc, char **argv) {
         if (select_slots(arg_t, &slots, &scnt) != 0) { rc = 2; goto out; }
 
         int changed = 0;
+        int offload_updated = 0;
         for (size_t i = 0; i < scnt; i++) {
             int ini_res = patch_one_ini_target(&ctx, &slots[i], backup_dir,
                                                entries, nentries, &changed);
@@ -3976,6 +4553,10 @@ int main(int argc, char **argv) {
                 rc = 1;
                 if (g_cmd_timed_out) break;
             }
+            if (patch_one_offload_target(&ctx, &slots[i], backup_dir, &changed, &offload_updated) != 0) {
+                rc = 1;
+                if (g_cmd_timed_out) break;
+            }
         }
 
         if (changed > 0) {
@@ -3983,7 +4564,8 @@ int main(int argc, char **argv) {
                 rc = 1;
             }
         }
-        printf("CHANGED=%d REBOOT_REQUIRED=%d\n", changed, changed > 0 ? 1 : 0);
+        printf("CHANGED=%d REBOOT_REQUIRED=%d OFFLOAD_UPDATED=%d\n",
+               changed, changed > 0 ? 1 : 0, offload_updated);
     } else if (strcmp(cmd, "restore") == 0) {
         const slot_target_t *slots = NULL;
         size_t scnt = 0;
@@ -4001,6 +4583,10 @@ int main(int argc, char **argv) {
                 if (g_cmd_timed_out) break;
             }
             if (restore_one_target(&ctx, backup_dir, slots[i].s2b_backup_prefix, slots[i].s2b_path, &changed) != 0) {
+                rc = 1;
+                if (g_cmd_timed_out) break;
+            }
+            if (restore_one_target(&ctx, backup_dir, slots[i].offload_backup_prefix, slots[i].offload_path, &changed) != 0) {
                 rc = 1;
                 if (g_cmd_timed_out) break;
             }

@@ -91,6 +91,7 @@ public class MainActivity extends Activity {
         TextView tvRoamingLine;
         TextView tvIniStatus;
         TextView tvSeStatus;
+        TextView tvOffloadStatus;
         TextView badgeCellBlock;
         Switch switchCellBlock;
         TextView tvCellBlockHint;
@@ -469,11 +470,13 @@ public class MainActivity extends Activity {
             sv.tvRoamingLine = makeSlotSubLine(2);
             sv.tvIniStatus = makeSlotSubLine(4);
             sv.tvSeStatus = makeSlotSubLine(2);
+            sv.tvOffloadStatus = makeSlotSubLine(2);
 
             sv.box.addView(sv.tvOperatorLine);
             sv.box.addView(sv.tvRoamingLine);
             sv.box.addView(sv.tvIniStatus);
             sv.box.addView(sv.tvSeStatus);
+            sv.box.addView(sv.tvOffloadStatus);
 
             sv.box.addView(UiHelper.makeDivider(this, palette, 8));
 
@@ -852,6 +855,9 @@ public class MainActivity extends Activity {
             sv.tvIniStatus.setTextColor(palette.textMuted);
             sv.tvSeStatus.setText("漫游解锁: 需要 Root 权限");
             sv.tvSeStatus.setTextColor(palette.textMuted);
+            sv.tvOffloadStatus.setVisibility(View.VISIBLE);
+            sv.tvOffloadStatus.setText("S2b 分流: 需要 Root 权限");
+            sv.tvOffloadStatus.setTextColor(palette.textMuted);
             UiHelper.styleBadge(this, sv.badgeCellBlock, "需 Root", palette.neutral, palette.neutralBg);
             sv.tvCellBlockHint.setText("授予 Root 权限后可控制单卡禁蜂窝纯 VoWiFi");
             sv.tvCellBlockHint.setTextColor(palette.textMuted);
@@ -863,6 +869,14 @@ public class MainActivity extends Activity {
 
         sv.tvSeStatus.setText(efs.getSeSummaryText());
         sv.tvSeStatus.setTextColor(resolveEfsLineColor(efs.seState));
+
+        if ("未读取".equals(efs.offloadState) && !"未读取".equals(efs.iniState)) {
+            sv.tvOffloadStatus.setVisibility(View.GONE);
+        } else {
+            sv.tvOffloadStatus.setVisibility(View.VISIBLE);
+            sv.tvOffloadStatus.setText(efs.getOffloadSummaryText());
+            sv.tvOffloadStatus.setTextColor(resolveEfsLineColor(efs.offloadState));
+        }
 
         renderCellBlockSlot(sv, slot, cb);
     }
@@ -1357,8 +1371,10 @@ public class MainActivity extends Activity {
             if (latestSnapshot != null) {
                 latestSnapshot.efs[0].iniState = TelephonyProbe.EfsSlotStatus.STATE_READ_TIMEOUT;
                 latestSnapshot.efs[0].seState = TelephonyProbe.EfsSlotStatus.STATE_READ_TIMEOUT;
+                latestSnapshot.efs[0].offloadState = TelephonyProbe.EfsSlotStatus.STATE_READ_TIMEOUT;
                 latestSnapshot.efs[1].iniState = TelephonyProbe.EfsSlotStatus.STATE_READ_TIMEOUT;
                 latestSnapshot.efs[1].seState = TelephonyProbe.EfsSlotStatus.STATE_READ_TIMEOUT;
+                latestSnapshot.efs[1].offloadState = TelephonyProbe.EfsSlotStatus.STATE_READ_TIMEOUT;
             }
             setBusy(false, actionName + "读取基带超时 (exit=" + r.exitCode
                     + ")，已释放锁；如设备不兼容可将 BACKEND=none 写入 " + RootShell.BACKEND_CONF_PATH);
@@ -1396,9 +1412,16 @@ public class MainActivity extends Activity {
 
         if (refreshed) {
             boolean hasDiag = latestSnapshot != null && latestSnapshot.hasDiagBackend();
-            setBusy(false, hasDiag
-                    ? actionName + "完成，基带正在重注册（20 秒后自动刷新 EFS 状态）"
-                    : actionName + "完成（已校准 siminfo 并触发 QRTR 基带重载）");
+            boolean offloadUpdated = r.stdout.contains("OFFLOAD_UPDATED=1") || r.stdout.contains("OFFLOAD_UPDATED=2");
+            String msg;
+            if (!hasDiag) {
+                msg = actionName + "完成（已校准 siminfo 并触发 QRTR 基带重载）";
+            } else if (offloadUpdated) {
+                msg = actionName + "完成，已解锁 WLAN Offload（若热刷新后未立即注册 VoWiFi，请重启手机 1 次）";
+            } else {
+                msg = actionName + "完成，基带正在重注册（20 秒后自动刷新 EFS 状态）";
+            }
+            setBusy(false, msg);
             refreshStateAsync(false, true);
         } else if (r.stdout.contains("VOWIFIX_RESTORED_COOLDOWN=1")) {
             setBusy(false, "已还原原始备份并完成 6s 落盘（45s 刷新冷却中，请稍后手动刷新或重启）");

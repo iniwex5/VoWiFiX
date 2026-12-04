@@ -116,11 +116,20 @@ public final class TelephonyProbe {
         public String iniState = "未读取";
         public String seState = "未读取";
         public String seDetail = "";
+        public String offloadState = "未读取";
+        public String offloadDetail = "";
         public int iniSize = 0;
 
         public boolean isFullyPatched() {
+            boolean offloadOk = "ALREADY_PATCHED".equals(offloadState)
+                    || "SKIP_INACTIVE".equals(offloadState)
+                    || "NOT_FOUND".equals(offloadState)
+                    || "SKIP_OTHER".equals(offloadState)
+                    || "SKIP_INVALID_LEN".equals(offloadState)
+                    || "未读取".equals(offloadState);
             return "ALREADY_PATCHED".equals(iniState) &&
-                    ("ALREADY_PATCHED".equals(seState) || "SKIP_INACTIVE".equals(seState) || "NOT_FOUND".equals(seState));
+                    ("ALREADY_PATCHED".equals(seState) || "SKIP_INACTIVE".equals(seState) || "NOT_FOUND".equals(seState)) &&
+                    offloadOk;
         }
 
         public boolean isAbsent() {
@@ -175,6 +184,40 @@ public final class TelephonyProbe {
                 return "漫游解锁: 读取失败";
             }
             return "漫游解锁: " + seState;
+        }
+
+        public String getOffloadSummaryText() {
+            if (STATE_NO_DIAG.equals(offloadState)) {
+                return "S2b 分流: 由上层配置与原厂 MBN 接管";
+            }
+            if (STATE_LOCK_BUSY.equals(offloadState)) {
+                return "S2b 分流: 守护正在操作中";
+            }
+            if (STATE_READ_TIMEOUT.equals(offloadState)) {
+                return "S2b 分流: 读取超时";
+            }
+            if ("ALREADY_PATCHED".equals(offloadState)) {
+                return "S2b 分流: 已启用" + (offloadDetail.isEmpty() ? "" : " (" + offloadDetail + ")");
+            }
+            if ("UNPATCHED".equals(offloadState)) {
+                return "S2b 分流: 已关闭/待解锁" + (offloadDetail.isEmpty() ? "" : " (" + offloadDetail + ")");
+            }
+            if ("SKIP_OTHER".equals(offloadState)) {
+                return "S2b 分流: 保留原厂值" + (offloadDetail.isEmpty() ? "" : " (" + offloadDetail + ")");
+            }
+            if ("SKIP_INVALID_LEN".equals(offloadState)) {
+                return "S2b 分流: 长度非常规，已跳过";
+            }
+            if ("SKIP_INACTIVE".equals(offloadState)) {
+                return "S2b 分流: 槽位未激活";
+            }
+            if ("NOT_FOUND".equals(offloadState)) {
+                return "S2b 分流: 无此项（沿用基带默认）";
+            }
+            if ("READ_ERROR".equals(offloadState)) {
+                return "S2b 分流: 读取失败";
+            }
+            return "S2b 分流: " + offloadState;
         }
     }
 
@@ -243,6 +286,7 @@ public final class TelephonyProbe {
 
     private static final Pattern INI_LINE = Pattern.compile("^(slot[01]) \\([^)]+\\): (.*)$");
     private static final Pattern SE_LINE = Pattern.compile("^(slot[01])_se \\([^)]+\\): (.*)$");
+    private static final Pattern OFFLOAD_LINE = Pattern.compile("^(slot[01])_offload \\([^)]+\\): (.*)$");
 
     private static final Pattern IMS_PHONE_ID_LINE = Pattern.compile("^mPhoneId\\s*=\\s*(\\d+)$");
     private static final Pattern IMS_REG_BOOL_LINE = Pattern.compile("^mImsRegistered\\s*=\\s*(true|false)$", Pattern.CASE_INSENSITIVE);
@@ -410,8 +454,10 @@ public final class TelephonyProbe {
             }
             snap.efs[0].iniState = "需要 Root 权限";
             snap.efs[0].seState = "需要 Root 权限";
+            snap.efs[0].offloadState = "需要 Root 权限";
             snap.efs[1].iniState = "需要 Root 权限";
             snap.efs[1].seState = "需要 Root 权限";
+            snap.efs[1].offloadState = "需要 Root 权限";
             return snap;
         }
 
@@ -504,8 +550,10 @@ public final class TelephonyProbe {
         if (snap.binaryAvailable && !snap.hasDiagBackend()) {
             snap.efs[0].iniState = EfsSlotStatus.STATE_NO_DIAG;
             snap.efs[0].seState = EfsSlotStatus.STATE_NO_DIAG;
+            snap.efs[0].offloadState = EfsSlotStatus.STATE_NO_DIAG;
             snap.efs[1].iniState = EfsSlotStatus.STATE_NO_DIAG;
             snap.efs[1].seState = EfsSlotStatus.STATE_NO_DIAG;
+            snap.efs[1].offloadState = EfsSlotStatus.STATE_NO_DIAG;
             return snap;
         }
 
@@ -524,8 +572,10 @@ public final class TelephonyProbe {
                 String label = classifyEfsQueryError(er.exitCode, er.stdout, er.stderr);
                 snap.efs[0].iniState = label;
                 snap.efs[0].seState = label;
+                snap.efs[0].offloadState = label;
                 snap.efs[1].iniState = label;
                 snap.efs[1].seState = label;
+                snap.efs[1].offloadState = label;
                 if (!msg.isEmpty()) {
                     snap.errorNote = msg;
                 }
@@ -1026,6 +1076,31 @@ public final class TelephonyProbe {
                 Matcher bytes = Pattern.compile("wfc=(\\S+) pref=(\\S+) roam=(\\S+)").matcher(info);
                 if (bytes.find()) {
                     efs[idx].seDetail = "wfc=" + bytes.group(1) + ", pref=" + bytes.group(2) + ", roam=" + bytes.group(3);
+                }
+                continue;
+            }
+            Matcher mOffload = OFFLOAD_LINE.matcher(line);
+            if (mOffload.matches()) {
+                int idx = "slot1".equals(mOffload.group(1)) ? 1 : 0;
+                String info = mOffload.group(2);
+                if (info.contains("ALREADY_PATCHED")) {
+                    efs[idx].offloadState = "ALREADY_PATCHED";
+                } else if (info.contains("UNPATCHED")) {
+                    efs[idx].offloadState = "UNPATCHED";
+                } else if (info.contains("SKIP_OTHER")) {
+                    efs[idx].offloadState = "SKIP_OTHER";
+                } else if (info.contains("SKIP_INVALID_LEN")) {
+                    efs[idx].offloadState = "SKIP_INVALID_LEN";
+                } else if (info.contains("SKIP_INACTIVE")) {
+                    efs[idx].offloadState = "SKIP_INACTIVE";
+                } else if (info.contains("NOT_FOUND")) {
+                    efs[idx].offloadState = "NOT_FOUND";
+                } else if (info.contains("READ_ERROR")) {
+                    efs[idx].offloadState = "READ_ERROR";
+                }
+                Matcher mv = Pattern.compile("val=(\\S+)").matcher(info);
+                if (mv.find()) {
+                    efs[idx].offloadDetail = mv.group(1);
                 }
             }
         }

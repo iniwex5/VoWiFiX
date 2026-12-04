@@ -374,7 +374,7 @@ apply_patch_and_refresh() {
                     # 仅按实际被写入变更的卡槽选择性触发 QMI 热刷新，热插副卡时不打断主卡在线状态
                     CHG_S0=0
                     CHG_S1=0
-                    printf '%s\n' "$OUT" | grep -qE "(/efsprofiles/overideconfig|/nv/item_files/ims/qp_ims_service_enablement_config|/data/iwlan_s2b_config\.xml) ->" && CHG_S0=1
+                    printf '%s\n' "$OUT" | grep -qE "(/efsprofiles/overideconfig|/nv/item_files/ims/qp_ims_service_enablement_config|/data/iwlan_s2b_config\.xml|/nv/item_files/data/wlan_config/wlan_offload_config) ->" && CHG_S0=1
                     printf '%s\n' "$OUT" | grep -q "_Subscription01 ->" && CHG_S1=1
                     if [ "$reason" = "sim_hot_swap" ]; then
                         case "$hot_swap_target" in
@@ -389,6 +389,10 @@ apply_patch_and_refresh() {
                         REFRESH_TARGET="slot1"
                     else
                         REFRESH_TARGET="all"
+                    fi
+
+                    if printf '%s\n' "$OUT" | grep -qE "OFFLOAD_UPDATED=[1-9]"; then
+                        log_msg "INFO: [$reason] unlocked wlan_offload_config (NV 70315 -> 0x02); if IWLAN does not activate after refresh, reboot device once"
                     fi
 
                     # 规程 A：EFS_SYNC_COMPLETE=1 后至少静候 5 秒以上才能触发任何基带复位或刷新动作
