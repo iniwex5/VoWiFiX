@@ -282,6 +282,19 @@ public final class TelephonyProbe {
         public boolean isHotRefreshUnsupported() {
             return "unsupported".equalsIgnoreCase(hotRefreshCapability);
         }
+
+        public String getHotRefreshLabel() {
+            if ("qmi_vs".equalsIgnoreCase(hotRefreshCapability)) {
+                return "QMI VS";
+            }
+            if ("qmi_pdc".equalsIgnoreCase(hotRefreshCapability)) {
+                return "QMI PDC";
+            }
+            if ("unsupported".equalsIgnoreCase(hotRefreshCapability)) {
+                return "不支持 (需重启)";
+            }
+            return "未探测";
+        }
     }
 
     private static final Pattern INI_LINE = Pattern.compile("^(slot[01]) \\([^)]+\\): (.*)$");

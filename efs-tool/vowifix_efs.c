@@ -85,7 +85,7 @@
 #define DEFAULT_LOCK_PATH "/data/adb/vowifix/diag.lock"
 #define DEFAULT_BACKEND_CONF "/data/adb/vowifix/backend.conf"
 
-/* Qualcomm QRTR 与 QMI VS EFS 热刷新参数（无需加载外部动态库） */
+/* Qualcomm QRTR 与 QMI VS / PDC EFS 热刷新参数（无需加载外部动态库） */
 #ifndef AF_QIPCRTR
 #define AF_QIPCRTR 42
 #endif
@@ -95,6 +95,21 @@
 #define QMI_VS_SERVICE_ID 0x00e5U
 #define QMI_VS_MSG_BIND_SUBS 0x0021U
 #define QMI_VS_MSG_REFRESH_EFS 0x008eU
+#define QMI_PDC_SERVICE_ID 0x0024U
+#define QMI_PDC_MSG_GET_SUPPORTED_FIELDS 0x001fU
+#define QMI_PDC_MSG_GET_SELECTED_CONFIG 0x0022U
+#define QMI_PDC_MSG_ACTIVATE_CONFIG 0x0027U
+#define QMI_PDC_ACT_FIELD_IND_TOKEN 0x01U
+#define QMI_PDC_ACT_FIELD_ACTIVATION_TYPE 0x02U
+#define QMI_PDC_ACT_FIELD_SUBS_ID 0x04U
+#define QMI_PDC_ACT_FIELD_SLOT_ID 0x08U
+#define QMI_PDC_ACT_REQUIRED_FIELDS \
+    (QMI_PDC_ACT_FIELD_IND_TOKEN | QMI_PDC_ACT_FIELD_ACTIVATION_TYPE | QMI_PDC_ACT_FIELD_SUBS_ID)
+#define QMI_PDC_SEL_FIELD_IND_TOKEN 0x01U
+#define QMI_PDC_SEL_FIELD_SUBS_ID 0x02U
+#define QMI_PDC_SEL_FIELD_SLOT_ID 0x04U
+#define QMI_PDC_SEL_REQUIRED_FIELDS (QMI_PDC_SEL_FIELD_IND_TOKEN | QMI_PDC_SEL_FIELD_SUBS_ID)
+#define QMI_ERR_NOT_PROVISIONED 0x0010U
 #define QMI_NAS_SERVICE_ID 0x0003U
 #define QMI_NAS_MSG_GET_SERVING_SYSTEM 0x0024U
 #define QMI_NAS_MSG_GET_SYS_SEL_PREF 0x0034U
@@ -103,6 +118,7 @@
 #define QMI_SUBS_SECONDARY 1U
 #define QMI_HDR_FLAG_REQ 0x00U
 #define QMI_HDR_FLAG_RESP 0x02U
+#define QMI_HDR_FLAG_IND 0x04U
 #define MCFG_TYPE_SW 1U
 #define MCFG_ACTIVATION_REFRESH_ONLY 1U
 
@@ -2559,22 +2575,498 @@ static int qrtr_is_unsupported_errno(int err) {
     return err == EAFNOSUPPORT || err == EPROTONOSUPPORT;
 }
 
-/* 纯只读无锁探测当前基带是否在线提供 QMI_VS (0xe5) 热刷新服务：1=支持，0=明确不支持，-1=通信异常 */
-static int qrtr_probe_qmi_vs(void) {
+/* 在 QMI 报文中查找指定标志、消息号与 TLV 编号的载荷切片；非目标报文返回 -2，格式错或未找到返回 -1 */
+static int qmi_find_tlv_by_flags(const uint8_t *buf, size_t len, uint8_t expected_flags,
+                                 uint16_t expected_msg, uint8_t target_type,
+                                 const uint8_t **out_val, uint16_t *out_len) {
+    if (!buf || len < sizeof(struct qmi_msg_hdr)) return -1;
+    const struct qmi_msg_hdr *rh = (const struct qmi_msg_hdr *)buf;
+    if (rh->flags != expected_flags || rh->msg_id != expected_msg) return -2;
+    if (sizeof(struct qmi_msg_hdr) + (size_t)rh->msg_len > len) return -1;
+
+    size_t off = sizeof(struct qmi_msg_hdr);
+    size_t end = off + (size_t)rh->msg_len;
+    while (off + 3 <= end) {
+        uint8_t t = buf[off];
+        uint16_t l = (uint16_t)(buf[off + 1] | ((uint16_t)buf[off + 2] << 8));
+        off += 3;
+        if (off + l > end) return -1;
+        if (t == target_type) {
+            if (out_val) *out_val = buf + off;
+            if (out_len) *out_len = l;
+            return 0;
+        }
+        off += l;
+    }
+    return -1;
+}
+
+static uint16_t read_le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t read_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int qmi_append_tlv_u16(uint8_t *buf, size_t *pos, size_t cap, uint8_t type, uint16_t val) {
+    if (!buf || !pos || *pos + 5U > cap) return -1;
+    buf[(*pos)++] = type;
+    buf[(*pos)++] = 2U;
+    buf[(*pos)++] = 0U;
+    buf[(*pos)++] = (uint8_t)(val & 0xFFU);
+    buf[(*pos)++] = (uint8_t)((val >> 8) & 0xFFU);
+    return 0;
+}
+
+static int qmi_append_tlv_u32(uint8_t *buf, size_t *pos, size_t cap, uint8_t type, uint32_t val) {
+    if (!buf || !pos || *pos + 7U > cap) return -1;
+    buf[(*pos)++] = type;
+    buf[(*pos)++] = 4U;
+    buf[(*pos)++] = 0U;
+    buf[(*pos)++] = (uint8_t)(val & 0xFFU);
+    buf[(*pos)++] = (uint8_t)((val >> 8) & 0xFFU);
+    buf[(*pos)++] = (uint8_t)((val >> 16) & 0xFFU);
+    buf[(*pos)++] = (uint8_t)((val >> 24) & 0xFFU);
+    return 0;
+}
+
+/* 构造 QMI Common GET_SUPPORTED_FIELDS_REQ (0x001F) 报文（查询目标 msg_id 的可选字段位图） */
+static int qmi_build_get_supported_fields_req(uint16_t txn_id, uint16_t target_msg_id,
+                                              uint8_t *out, size_t cap) {
+    if (!out || cap < sizeof(struct qmi_msg_hdr) + 5U) return -1;
+    struct qmi_msg_hdr *hdr = (struct qmi_msg_hdr *)out;
+    hdr->flags = QMI_HDR_FLAG_REQ;
+    hdr->txn_id = txn_id;
+    hdr->msg_id = QMI_PDC_MSG_GET_SUPPORTED_FIELDS;
+    size_t pos = sizeof(struct qmi_msg_hdr);
+    if (qmi_append_tlv_u16(out, &pos, cap, 0x01U, target_msg_id) != 0) return -1;
+    hdr->msg_len = (uint16_t)(pos - sizeof(struct qmi_msg_hdr));
+    return (int)pos;
+}
+
+/* 解析 GET_SUPPORTED_FIELDS_RESP (0x001F)：返回 0=成功并输出 TLV 0x10 首字节位图，1=QMI拒绝，-2=非目标包，-1=格式错 */
+static int qmi_parse_supported_fields_resp(const uint8_t *buf, size_t len, uint16_t expected_txn,
+                                           uint8_t *out_req_mask0, uint32_t *out_res, uint32_t *out_err) {
+    if (!buf || len < sizeof(struct qmi_msg_hdr)) return -1;
+    const struct qmi_msg_hdr *rh = (const struct qmi_msg_hdr *)buf;
+    if (rh->flags != QMI_HDR_FLAG_RESP || rh->txn_id != expected_txn ||
+        rh->msg_id != QMI_PDC_MSG_GET_SUPPORTED_FIELDS) {
+        return -2;
+    }
+    const uint8_t *rv = NULL;
+    uint16_t rlen = 0;
+    if (qmi_find_tlv_by_flags(buf, len, QMI_HDR_FLAG_RESP, QMI_PDC_MSG_GET_SUPPORTED_FIELDS,
+                              0x02U, &rv, &rlen) != 0 || rlen < 4U) {
+        return -1;
+    }
+    uint32_t qres = (uint32_t)read_le16(rv);
+    uint32_t qerr = (uint32_t)read_le16(rv + 2);
+    if (out_res) *out_res = qres;
+    if (out_err) *out_err = qerr;
+    if (qres != 0U || qerr != 0U) return 1;
+
+    uint8_t mask0 = 0U;
+    const uint8_t *fv = NULL;
+    uint16_t flen = 0;
+    if (qmi_find_tlv_by_flags(buf, len, QMI_HDR_FLAG_RESP, QMI_PDC_MSG_GET_SUPPORTED_FIELDS,
+                              0x10U, &fv, &flen) == 0 && flen >= 2U) {
+        uint8_t cnt = fv[0];
+        if (cnt > 0U && (size_t)(1U + cnt) <= (size_t)flen) {
+            mask0 = fv[1];
+        }
+    }
+    if (out_req_mask0) *out_req_mask0 = mask0;
+    return 0;
+}
+
+/* 构造 QMI_PDC_GET_SELECTED_CONFIG_REQ (0x0022)：只读查询指定订阅的当前活动与 pending MBN */
+static int qmi_build_pdc_get_selected_req(uint16_t txn_id, uint32_t config_type,
+                                          uint32_t ind_token, uint32_t subs_id,
+                                          int include_slot, uint32_t slot_id,
+                                          uint8_t *out, size_t cap) {
+    if (!out || cap < sizeof(struct qmi_msg_hdr) + 28U) return -1;
+    struct qmi_msg_hdr *hdr = (struct qmi_msg_hdr *)out;
+    hdr->flags = QMI_HDR_FLAG_REQ;
+    hdr->txn_id = txn_id;
+    hdr->msg_id = QMI_PDC_MSG_GET_SELECTED_CONFIG;
+    size_t pos = sizeof(struct qmi_msg_hdr);
+    if (qmi_append_tlv_u32(out, &pos, cap, 0x01U, config_type) != 0) return -1;
+    if (qmi_append_tlv_u32(out, &pos, cap, 0x10U, ind_token) != 0) return -1;
+    if (qmi_append_tlv_u32(out, &pos, cap, 0x11U, subs_id) != 0) return -1;
+    if (include_slot && qmi_append_tlv_u32(out, &pos, cap, 0x12U, slot_id) != 0) return -1;
+    hdr->msg_len = (uint16_t)(pos - sizeof(struct qmi_msg_hdr));
+    return (int)pos;
+}
+
+/* 解析 QMI_PDC_GET_SELECTED_CONFIG_IND (0x0022)：严格校验 ind_token，并提取 error/active/pending 状态 */
+static int qmi_parse_pdc_get_selected_ind(const uint8_t *buf, size_t len, uint32_t expected_token,
+                                          uint16_t *out_err, int *out_has_active, int *out_has_pending) {
+    if (!buf || len < sizeof(struct qmi_msg_hdr)) return -1;
+    const struct qmi_msg_hdr *rh = (const struct qmi_msg_hdr *)buf;
+    if (rh->flags != QMI_HDR_FLAG_IND || rh->msg_id != QMI_PDC_MSG_GET_SELECTED_CONFIG) {
+        return -2;
+    }
+    const uint8_t *tv = NULL;
+    uint16_t tlen = 0;
+    if (qmi_find_tlv_by_flags(buf, len, QMI_HDR_FLAG_IND, QMI_PDC_MSG_GET_SELECTED_CONFIG,
+                              0x10U, &tv, &tlen) != 0 || tlen < 4U) {
+        return -2;
+    }
+    if (read_le32(tv) != expected_token) {
+        return -2;
+    }
+    const uint8_t *ev = NULL;
+    uint16_t elen = 0;
+    if (qmi_find_tlv_by_flags(buf, len, QMI_HDR_FLAG_IND, QMI_PDC_MSG_GET_SELECTED_CONFIG,
+                              0x01U, &ev, &elen) != 0 || elen < 2U) {
+        return -1;
+    }
+    uint16_t err = read_le16(ev);
+    int has_active = 0;
+    int has_pending = 0;
+    const uint8_t *av = NULL;
+    uint16_t alen = 0;
+    if (qmi_find_tlv_by_flags(buf, len, QMI_HDR_FLAG_IND, QMI_PDC_MSG_GET_SELECTED_CONFIG,
+                              0x11U, &av, &alen) == 0 && alen >= 1U) {
+        uint8_t n = av[0];
+        if (n > 0U && (size_t)(1U + n) <= (size_t)alen) has_active = 1;
+    }
+    const uint8_t *pv = NULL;
+    uint16_t plen = 0;
+    if (qmi_find_tlv_by_flags(buf, len, QMI_HDR_FLAG_IND, QMI_PDC_MSG_GET_SELECTED_CONFIG,
+                              0x12U, &pv, &plen) == 0 && plen >= 1U) {
+        uint8_t n = pv[0];
+        if (n > 0U && (size_t)(1U + n) <= (size_t)plen) has_pending = 1;
+    }
+    if (out_err) *out_err = err;
+    if (out_has_active) *out_has_active = has_active;
+    if (out_has_pending) *out_has_pending = has_pending;
+    return 0;
+}
+
+/* 构造 QMI_PDC_ACTIVATE_CONFIG_REQ (0x0027)：硬约束只允许 MODEM_SW(1) + REFRESH_ONLY(1)，严禁发出 REGULAR(0) */
+static int qmi_build_pdc_activate_refresh_req(uint16_t txn_id, uint32_t config_type,
+                                              uint32_t ind_token, uint32_t activation_type,
+                                              uint32_t subs_id, int include_slot, uint32_t slot_id,
+                                              uint8_t *out, size_t cap) {
+    if (config_type != MCFG_TYPE_SW || activation_type != MCFG_ACTIVATION_REFRESH_ONLY) {
+        return -1;
+    }
+    if (!out || cap < sizeof(struct qmi_msg_hdr) + 35U) return -1;
+    struct qmi_msg_hdr *hdr = (struct qmi_msg_hdr *)out;
+    hdr->flags = QMI_HDR_FLAG_REQ;
+    hdr->txn_id = txn_id;
+    hdr->msg_id = QMI_PDC_MSG_ACTIVATE_CONFIG;
+    size_t pos = sizeof(struct qmi_msg_hdr);
+    if (qmi_append_tlv_u32(out, &pos, cap, 0x01U, config_type) != 0) return -1;
+    if (qmi_append_tlv_u32(out, &pos, cap, 0x10U, ind_token) != 0) return -1;
+    if (qmi_append_tlv_u32(out, &pos, cap, 0x11U, activation_type) != 0) return -1;
+    if (qmi_append_tlv_u32(out, &pos, cap, 0x12U, subs_id) != 0) return -1;
+    if (include_slot && qmi_append_tlv_u32(out, &pos, cap, 0x13U, slot_id) != 0) return -1;
+    hdr->msg_len = (uint16_t)(pos - sizeof(struct qmi_msg_hdr));
+    return (int)pos;
+}
+
+/* 解析 QMI_PDC_ACTIVATE_CONFIG_IND (0x0027)：严格匹配 ind_token 并提取 error */
+static int qmi_parse_pdc_activate_ind(const uint8_t *buf, size_t len, uint32_t expected_token,
+                                      uint16_t *out_err) {
+    if (!buf || len < sizeof(struct qmi_msg_hdr)) return -1;
+    const struct qmi_msg_hdr *rh = (const struct qmi_msg_hdr *)buf;
+    if (rh->flags != QMI_HDR_FLAG_IND || rh->msg_id != QMI_PDC_MSG_ACTIVATE_CONFIG) {
+        return -2;
+    }
+    const uint8_t *tv = NULL;
+    uint16_t tlen = 0;
+    if (qmi_find_tlv_by_flags(buf, len, QMI_HDR_FLAG_IND, QMI_PDC_MSG_ACTIVATE_CONFIG,
+                              0x10U, &tv, &tlen) != 0 || tlen < 4U) {
+        return -2;
+    }
+    if (read_le32(tv) != expected_token) {
+        return -2;
+    }
+    const uint8_t *ev = NULL;
+    uint16_t elen = 0;
+    if (qmi_find_tlv_by_flags(buf, len, QMI_HDR_FLAG_IND, QMI_PDC_MSG_ACTIVATE_CONFIG,
+                              0x01U, &ev, &elen) != 0 || elen < 2U) {
+        return -1;
+    }
+    if (out_err) *out_err = read_le16(ev);
+    return 0;
+}
+
+/* 通用 QRTR/UNIX datagram 发送封装：dst 为 NULL 时走 send()（便于 socketpair 自测） */
+static ssize_t qmi_dgram_send(int fd, const struct sockaddr_qrtr_uapi *dst,
+                              const uint8_t *buf, size_t len) {
+    if (dst) {
+        return sendto(fd, buf, len, 0, (const struct sockaddr *)dst, sizeof(*dst));
+    }
+    return send(fd, buf, len, 0);
+}
+
+/* 查询 QMI_PDC (0x0024) 目标消息的可选请求字段位图；返回 0=成功，1=QMI拒绝，-1=通信或解析失败 */
+static int qmi_pdc_query_supported_fields(int fd, const struct sockaddr_qrtr_uapi *dst,
+                                          uint16_t txn_id, uint16_t target_msg_id,
+                                          uint8_t *out_mask0) {
+    uint8_t req[32];
+    int req_len = qmi_build_get_supported_fields_req(txn_id, target_msg_id, req, sizeof(req));
+    if (req_len < 0) return -1;
+    if (qmi_dgram_send(fd, dst, req, (size_t)req_len) < 0) return -1;
+
+    uint8_t rsp[512];
+    for (int tries = 0; tries < 12; tries++) {
+        ssize_t n = recv(fd, rsp, sizeof(rsp), 0);
+        if (n < 0) return -1;
+        uint8_t mask0 = 0U;
+        uint32_t qres = 0xFFFFFFFFU, qerr = 0xFFFFFFFFU;
+        int pr = qmi_parse_supported_fields_resp(rsp, (size_t)n, txn_id, &mask0, &qres, &qerr);
+        if (pr == -2) continue;
+        if (pr == 0) {
+            if (out_mask0) *out_mask0 = mask0;
+            return 0;
+        }
+        return (pr == 1) ? 1 : -1;
+    }
+    return -1;
+}
+
+/* 探测指定 QMI_PDC 通道是否满足 REFRESH_ONLY 所需字段位图；返回 1=支持，0=不支持，-1=通信异常 */
+static int qmi_pdc_probe_fields_on_fd(int fd, const struct sockaddr_qrtr_uapi *dst,
+                                      uint8_t *out_act_mask, uint8_t *out_sel_mask) {
+    uint8_t act_mask = 0U, sel_mask = 0U;
+    int rc_act = qmi_pdc_query_supported_fields(fd, dst, 1, QMI_PDC_MSG_ACTIVATE_CONFIG, &act_mask);
+    if (rc_act < 0) return -1;
+    if (rc_act != 0 || (act_mask & QMI_PDC_ACT_REQUIRED_FIELDS) != QMI_PDC_ACT_REQUIRED_FIELDS) {
+        return 0;
+    }
+    int rc_sel = qmi_pdc_query_supported_fields(fd, dst, 2, QMI_PDC_MSG_GET_SELECTED_CONFIG, &sel_mask);
+    if (rc_sel < 0) return -1;
+    if (rc_sel != 0 || (sel_mask & QMI_PDC_SEL_REQUIRED_FIELDS) != QMI_PDC_SEL_REQUIRED_FIELDS) {
+        return 0;
+    }
+    if (out_act_mask) *out_act_mask = act_mask;
+    if (out_sel_mask) *out_sel_mask = sel_mask;
+    return 1;
+}
+
+/* 在已有 socket 上执行单槽 QMI_PDC REFRESH_ONLY 完整守卫事务：
+ * 0x001F 字段位图检查 -> 0x0022 无 pending 核验 -> 0x0027 (REFRESH_ONLY) + 等待匹配 IND。
+ * 返回：0=成功，-2=非严格模式下空槽跳过，-3=能力缺失/有pending/拒绝/超时（安全降级提示重启）。 */
+static int qmi_pdc_refresh_single_sub_on_fd(int fd, const struct sockaddr_qrtr_uapi *dst,
+                                            uint32_t subs_id, int strict_sub) {
+    uint8_t act_mask = 0U, sel_mask = 0U;
+    int probe_rc = qmi_pdc_probe_fields_on_fd(fd, dst, &act_mask, &sel_mask);
+    if (probe_rc != 1) {
+        printf("EFS_REFRESH_UNSUPPORTED=1 reason=pdc_fields_unsupported sub=%u\n", subs_id);
+        fprintf(stderr, "QMI_PDC(sub=%u) unsupported fields (probe=%d act_mask=0x%02x sel_mask=0x%02x)\n",
+                subs_id, probe_rc, act_mask, sel_mask);
+        return -3;
+    }
+
+    int sel_has_slot = (sel_mask & QMI_PDC_SEL_FIELD_SLOT_ID) != 0U;
+    int act_has_slot = (act_mask & QMI_PDC_ACT_FIELD_SLOT_ID) != 0U;
+    uint32_t slot_id = subs_id;
+    uint32_t sel_token = 0x56570100U | (subs_id & 0xFFU);
+    uint32_t act_token = 0x56570200U | (subs_id & 0xFFU);
+
+    /* 步骤 1：只读检查目标订阅当前活动与 pending MBN，严禁在存在 pending 时触发激活 */
+    uint8_t sel_req[64];
+    int sel_len = qmi_build_pdc_get_selected_req(3, MCFG_TYPE_SW, sel_token, subs_id,
+                                                 sel_has_slot, slot_id, sel_req, sizeof(sel_req));
+    if (sel_len < 0 || qmi_dgram_send(fd, dst, sel_req, (size_t)sel_len) < 0) {
+        printf("EFS_REFRESH_UNSUPPORTED=1 reason=pdc_select_send_failed sub=%u\n", subs_id);
+        return -3;
+    }
+
+    int got_sel_resp = 0, got_sel_ind = 0;
+    uint32_t sel_qres = 0xFFFFFFFFU, sel_qerr = 0xFFFFFFFFU;
+    uint16_t sel_ind_err = 0xFFFFU;
+    int has_active = 0, has_pending = 0;
+    long sel_deadline = diag_now_ms() + 5000L;
+    uint8_t pkt[1024];
+
+    for (int tries = 0; tries < 24 && (!got_sel_resp || !got_sel_ind); tries++) {
+        if (diag_now_ms() > sel_deadline) break;
+        ssize_t n = recv(fd, pkt, sizeof(pkt), 0);
+        if (n < 0) break;
+        if (!got_sel_resp) {
+            int pr = qmi_parse_void_resp(pkt, (size_t)n, 3, QMI_PDC_MSG_GET_SELECTED_CONFIG,
+                                         &sel_qres, &sel_qerr);
+            if (pr == 0) {
+                got_sel_resp = 1;
+                if (sel_qres != 0U || sel_qerr != 0U) break;
+                continue;
+            }
+        }
+        if (!got_sel_ind) {
+            int ir = qmi_parse_pdc_get_selected_ind(pkt, (size_t)n, sel_token,
+                                                    &sel_ind_err, &has_active, &has_pending);
+            if (ir == 0) {
+                got_sel_ind = 1;
+                continue;
+            }
+        }
+    }
+
+    if (!got_sel_resp || sel_qres != 0U || sel_qerr != 0U || !got_sel_ind) {
+        printf("EFS_REFRESH_UNSUPPORTED=1 reason=pdc_select_failed sub=%u resp=%d/%u/%u ind=%d\n",
+               subs_id, got_sel_resp, sel_qres, sel_qerr, got_sel_ind);
+        fprintf(stderr, "QMI_PDC GET_SELECTED_CONFIG(sub=%u) failed: resp=%d(%u/%u) ind=%d\n",
+                subs_id, got_sel_resp, sel_qres, sel_qerr, got_sel_ind);
+        return -3;
+    }
+    if (has_pending) {
+        printf("EFS_REFRESH_UNSUPPORTED=1 reason=pdc_pending_config sub=%u\n", subs_id);
+        fprintf(stderr, "QMI_PDC(sub=%u) has pending MBN config; refusing REFRESH_ONLY to avoid interference\n",
+                subs_id);
+        return -3;
+    }
+    if (sel_ind_err == QMI_ERR_NOT_PROVISIONED || (sel_ind_err == 0U && !has_active)) {
+        if (!strict_sub) {
+            printf("EFS_REFRESH_SKIP method=qmi_pdc sub=%u reason=no_active_config\n", subs_id);
+            return -2;
+        }
+        printf("EFS_REFRESH_UNSUPPORTED=1 reason=pdc_no_active_config sub=%u err=0x%04x\n",
+               subs_id, (unsigned)sel_ind_err);
+        return -3;
+    }
+    if (sel_ind_err != 0U) {
+        printf("EFS_REFRESH_UNSUPPORTED=1 reason=pdc_select_ind_err sub=%u err=0x%04x\n",
+               subs_id, (unsigned)sel_ind_err);
+        return -3;
+    }
+
+    /* 步骤 2：发起严格 REFRESH_ONLY (0x01) 激活并校验同步 RESP + 匹配 token 的异步 IND */
+    uint8_t act_req[64];
+    int act_len = qmi_build_pdc_activate_refresh_req(4, MCFG_TYPE_SW, act_token,
+                                                     MCFG_ACTIVATION_REFRESH_ONLY, subs_id,
+                                                     act_has_slot, slot_id, act_req, sizeof(act_req));
+    if (act_len < 0 || qmi_dgram_send(fd, dst, act_req, (size_t)act_len) < 0) {
+        printf("EFS_REFRESH_UNSUPPORTED=1 reason=pdc_activate_send_failed sub=%u\n", subs_id);
+        return -3;
+    }
+
+    int got_act_resp = 0, got_act_ind = 0;
+    uint32_t act_qres = 0xFFFFFFFFU, act_qerr = 0xFFFFFFFFU;
+    uint16_t act_ind_err = 0xFFFFU;
+    long act_deadline = diag_now_ms() + 10000L;
+
+    for (int tries = 0; tries < 32 && (!got_act_resp || !got_act_ind); tries++) {
+        if (diag_now_ms() > act_deadline) break;
+        ssize_t n = recv(fd, pkt, sizeof(pkt), 0);
+        if (n < 0) break;
+        if (!got_act_resp) {
+            int pr = qmi_parse_void_resp(pkt, (size_t)n, 4, QMI_PDC_MSG_ACTIVATE_CONFIG,
+                                         &act_qres, &act_qerr);
+            if (pr == 0) {
+                got_act_resp = 1;
+                if (act_qres != 0U || act_qerr != 0U) break;
+                continue;
+            }
+        }
+        if (!got_act_ind) {
+            int ir = qmi_parse_pdc_activate_ind(pkt, (size_t)n, act_token, &act_ind_err);
+            if (ir == 0) {
+                got_act_ind = 1;
+                continue;
+            }
+        }
+    }
+
+    if (!got_act_resp || act_qres != 0U || act_qerr != 0U || !got_act_ind || act_ind_err != 0U) {
+        printf("EFS_REFRESH_UNSUPPORTED=1 reason=pdc_activate_failed sub=%u resp=%d/%u/%u ind=%d/0x%04x\n",
+               subs_id, got_act_resp, act_qres, act_qerr, got_act_ind, (unsigned)act_ind_err);
+        fprintf(stderr, "QMI_PDC ACTIVATE_CONFIG(REFRESH_ONLY, sub=%u) failed: resp=%d(%u/%u) ind=%d(0x%04x)\n",
+                subs_id, got_act_resp, act_qres, act_qerr, got_act_ind, (unsigned)act_ind_err);
+        return -3;
+    }
+
+    printf("EFS_REFRESH_OK=1 method=qmi_pdc sub=%u slot=%u cfg=%u act=%u\n",
+           subs_id, act_has_slot ? slot_id : subs_id, MCFG_TYPE_SW, MCFG_ACTIVATION_REFRESH_ONLY);
+    return 0;
+}
+
+/* 对单一卡槽创建独立 QRTR 客户端并执行标准 QMI_PDC (0x0024) REFRESH_ONLY 回退 */
+static int qmi_trigger_pdc_single_sub_refresh(uint32_t subs_id, int strict_sub) {
+    int fd = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        int err = errno;
+        if (qrtr_is_unsupported_errno(err)) {
+            printf("EFS_REFRESH_UNSUPPORTED=1 reason=qrtr_unsupported\n");
+            return -3;
+        }
+        fprintf(stderr, "socket(AF_QIPCRTR) failed: %s\n", strerror(err));
+        return -1;
+    }
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    uint32_t node = 0, port = 0;
+    int lrc = qrtr_lookup_service(fd, QMI_PDC_SERVICE_ID, &node, &port);
+    if (lrc == -2) {
+        printf("EFS_REFRESH_UNSUPPORTED=1 reason=qmi_vs_and_pdc_offline\n");
+        fprintf(stderr, "QRTR services 0x%x & 0x%x not online (hot refresh unsupported; reboot required)\n",
+                QMI_VS_SERVICE_ID, QMI_PDC_SERVICE_ID);
+        close(fd);
+        return -3;
+    }
+    if (lrc != 0) {
+        fprintf(stderr, "QRTR service 0x%x lookup failed\n", QMI_PDC_SERVICE_ID);
+        close(fd);
+        return -1;
+    }
+
+    struct sockaddr_qrtr_uapi dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sq_family = AF_QIPCRTR;
+    dst.sq_node = node;
+    dst.sq_port = port;
+
+    int rc = qmi_pdc_refresh_single_sub_on_fd(fd, &dst, subs_id, strict_sub);
+    close(fd);
+    return rc;
+}
+
+/* 纯只读无锁探测当前基带热刷新能力：1=QMI_VS(0xe5)，2=标准QMI_PDC(0x24) REFRESH_ONLY，0=不支持，-1=通信异常 */
+static int qrtr_probe_refresh_capability(void) {
     int fd = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
     if (fd < 0) {
         return qrtr_is_unsupported_errno(errno) ? 0 : -1;
     }
     struct timeval tv;
-    tv.tv_sec = 1;
+    tv.tv_sec = 2;
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     uint32_t node = 0, port = 0;
     int lrc = qrtr_lookup_service(fd, QMI_VS_SERVICE_ID, &node, &port);
+    if (lrc == 0) {
+        close(fd);
+        return 1;
+    }
+    if (lrc != -2) {
+        close(fd);
+        return -1;
+    }
+
+    int prc = qrtr_lookup_service(fd, QMI_PDC_SERVICE_ID, &node, &port);
+    if (prc == 0) {
+        struct sockaddr_qrtr_uapi dst;
+        memset(&dst, 0, sizeof(dst));
+        dst.sq_family = AF_QIPCRTR;
+        dst.sq_node = node;
+        dst.sq_port = port;
+        int f_ok = qmi_pdc_probe_fields_on_fd(fd, &dst, NULL, NULL);
+        close(fd);
+        if (f_ok == 1) return 2;
+        if (f_ok == 0) return 0;
+        return -1;
+    }
     close(fd);
-    if (lrc == 0) return 1;
-    if (lrc == -2) return 0;
+    if (prc == -2) return 0;
     return -1;
 }
 
@@ -2634,10 +3126,13 @@ static int qmi_trigger_single_sub_refresh(uint32_t subs_id, uint32_t config_type
     uint32_t node = 0, port = 0;
     int lrc = qrtr_lookup_service(fd, QMI_VS_SERVICE_ID, &node, &port);
     if (lrc == -2) {
+        close(fd);
+        if (config_type == MCFG_TYPE_SW && activation_type == MCFG_ACTIVATION_REFRESH_ONLY) {
+            return qmi_trigger_pdc_single_sub_refresh(subs_id, strict_bind);
+        }
         printf("EFS_REFRESH_UNSUPPORTED=1 reason=qmi_vs_offline service=0x%x\n", QMI_VS_SERVICE_ID);
         fprintf(stderr, "QRTR service 0x%x not online (hot refresh unsupported on this baseband; reboot required)\n",
                 QMI_VS_SERVICE_ID);
-        close(fd);
         return -3;
     }
     if (lrc != 0) {
@@ -2697,7 +3192,7 @@ static int qmi_trigger_single_sub_refresh(uint32_t subs_id, uint32_t config_type
                                      txn, QMI_VS_MSG_REFRESH_EFS, &qres, &qerr);
         if (rrc == 0) {
             close(fd);
-            printf("EFS_REFRESH_OK=1 sub=%u node=%u port=%u cfg=%u act=%u\n",
+            printf("EFS_REFRESH_OK=1 method=qmi_vs sub=%u node=%u port=%u cfg=%u act=%u\n",
                    subs_id, node, port, config_type, activation_type);
             return 0;
         }
@@ -3996,7 +4491,192 @@ static int run_self_tests(void) {
         return 1;
     }
 
-    printf("SELF-TEST PASSED: all 18 INI/SE/S2B/Offload merge, EFS2 Item PUT/GET, diagchar ABI/SIGALRM/lock, diag-router & QMI VS/NAS cases OK\n");
+    /* 用例 19：QMI_PDC (0x0024) 报文构造、位图解析、非 REFRESH_ONLY 硬拦截与 IND token/pending 校验 */
+    uint8_t pdc_buf[128];
+    int f_len = qmi_build_get_supported_fields_req(1, QMI_PDC_MSG_ACTIVATE_CONFIG, pdc_buf, sizeof(pdc_buf));
+    if (f_len != 12 || pdc_buf[0] != QMI_HDR_FLAG_REQ || read_le16(pdc_buf + 3) != QMI_PDC_MSG_GET_SUPPORTED_FIELDS ||
+        pdc_buf[7] != 0x01U || read_le16(pdc_buf + 10) != QMI_PDC_MSG_ACTIVATE_CONFIG) {
+        fprintf(stderr, "FAIL T19 build GET_SUPPORTED_FIELDS req\n");
+        return 1;
+    }
+
+    /* 模拟 violet 实机回读的 01 0f 位图（TLV 0x10..0x13 全支持）与缺失 0x11 的位图 */
+    const uint8_t pdc_f_ok[] = {
+        0x02, 0x01, 0x00, 0x1F, 0x00, 0x0C, 0x00,
+        0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x10, 0x02, 0x00, 0x01, 0x0F
+    };
+    const uint8_t pdc_f_no_act[] = {
+        0x02, 0x01, 0x00, 0x1F, 0x00, 0x0C, 0x00,
+        0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x10, 0x02, 0x00, 0x01, 0x05 /* 缺 bit1 (0x11 activation_type) */
+    };
+    uint8_t f_mask = 0;
+    uint32_t f_res = 1, f_err = 1;
+    if (qmi_parse_supported_fields_resp(pdc_f_ok, sizeof(pdc_f_ok), 1, &f_mask, &f_res, &f_err) != 0 ||
+        f_mask != 0x0FU || (f_mask & QMI_PDC_ACT_REQUIRED_FIELDS) != QMI_PDC_ACT_REQUIRED_FIELDS) {
+        fprintf(stderr, "FAIL T19 parse supported_fields 01 0f\n");
+        return 1;
+    }
+    if (qmi_parse_supported_fields_resp(pdc_f_no_act, sizeof(pdc_f_no_act), 1, &f_mask, &f_res, &f_err) != 0 ||
+        (f_mask & QMI_PDC_ACT_REQUIRED_FIELDS) == QMI_PDC_ACT_REQUIRED_FIELDS) {
+        fprintf(stderr, "FAIL T19 detect missing activation_type bit\n");
+        return 1;
+    }
+
+    /* 硬约束校验：ACTIVATE_CONFIG 严禁构造 REGULAR(0)，仅允许 MODEM_SW(1) + REFRESH_ONLY(1) */
+    if (qmi_build_pdc_activate_refresh_req(4, MCFG_TYPE_SW, 0x12345678U, 0U, 1U, 1, 1U,
+                                           pdc_buf, sizeof(pdc_buf)) != -1 ||
+        qmi_build_pdc_activate_refresh_req(4, 0U, 0x12345678U, MCFG_ACTIVATION_REFRESH_ONLY, 1U, 1, 1U,
+                                           pdc_buf, sizeof(pdc_buf)) != -1) {
+        fprintf(stderr, "FAIL T19 must reject non-REFRESH_ONLY / non-SW PDC activate\n");
+        return 1;
+    }
+    int a_len = qmi_build_pdc_activate_refresh_req(4, MCFG_TYPE_SW, 0x56570201U,
+                                                   MCFG_ACTIVATION_REFRESH_ONLY, 1U, 1, 1U,
+                                                   pdc_buf, sizeof(pdc_buf));
+    if (a_len != 42 || pdc_buf[0] != QMI_HDR_FLAG_REQ || read_le16(pdc_buf + 3) != QMI_PDC_MSG_ACTIVATE_CONFIG ||
+        pdc_buf[7] != 0x01U || pdc_buf[14] != 0x10U || pdc_buf[21] != 0x11U ||
+        pdc_buf[28] != 0x12U || pdc_buf[35] != 0x13U ||
+        read_le32(pdc_buf + 24) != MCFG_ACTIVATION_REFRESH_ONLY) {
+        fprintf(stderr, "FAIL T19 build ACTIVATE_CONFIG REFRESH_ONLY req (len=%d)\n", a_len);
+        return 1;
+    }
+
+    /* GET_SELECTED_CONFIG_IND 解析：active 无 pending 放行，有 pending 检出，错配 token 跳过 */
+    const uint8_t sel_ind_clean[] = {
+        0x04, 0x00, 0x00, 0x22, 0x00, 0x12, 0x00,
+        0x01, 0x02, 0x00, 0x00, 0x00,
+        0x10, 0x04, 0x00, 0x01, 0x01, 0x57, 0x56,
+        0x11, 0x03, 0x00, 0x02, 0xAA, 0xBB
+    };
+    const uint8_t sel_ind_pending[] = {
+        0x04, 0x00, 0x00, 0x22, 0x00, 0x18, 0x00,
+        0x01, 0x02, 0x00, 0x00, 0x00,
+        0x10, 0x04, 0x00, 0x01, 0x01, 0x57, 0x56,
+        0x11, 0x03, 0x00, 0x02, 0xAA, 0xBB,
+        0x12, 0x03, 0x00, 0x02, 0xCC, 0xDD
+    };
+    uint16_t s_err = 0xFFFFU;
+    int s_act = 0, s_pend = 0;
+    if (qmi_parse_pdc_get_selected_ind(sel_ind_clean, sizeof(sel_ind_clean), 0x56570101U,
+                                       &s_err, &s_act, &s_pend) != 0 ||
+        s_err != 0U || s_act != 1 || s_pend != 0) {
+        fprintf(stderr, "FAIL T19 parse clean GET_SELECTED_CONFIG_IND\n");
+        return 1;
+    }
+    if (qmi_parse_pdc_get_selected_ind(sel_ind_clean, sizeof(sel_ind_clean), 0xDEADBEEFU,
+                                       &s_err, &s_act, &s_pend) != -2) {
+        fprintf(stderr, "FAIL T19 mismatch token on GET_SELECTED_CONFIG_IND\n");
+        return 1;
+    }
+    if (qmi_parse_pdc_get_selected_ind(sel_ind_pending, sizeof(sel_ind_pending), 0x56570101U,
+                                       &s_err, &s_act, &s_pend) != 0 ||
+        s_pend != 1) {
+        fprintf(stderr, "FAIL T19 detect pending_config_id in IND\n");
+        return 1;
+    }
+
+    /* 用例 20：QMI_PDC 端到端状态机模拟（成功闭环 + pending 硬拒绝绝不发 0x0027） */
+    int pdc_sv[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pdc_sv) != 0) {
+        fprintf(stderr, "FAIL T20 socketpair\n");
+        return 1;
+    }
+    struct timeval pdc_tv = { 1, 0 };
+    setsockopt(pdc_sv[0], SOL_SOCKET, SO_RCVTIMEO, &pdc_tv, sizeof(pdc_tv));
+    setsockopt(pdc_sv[1], SOL_SOCKET, SO_RCVTIMEO, &pdc_tv, sizeof(pdc_tv));
+
+    const uint8_t pdc_f_sel_ok[] = {
+        0x02, 0x02, 0x00, 0x1F, 0x00, 0x0C, 0x00,
+        0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x10, 0x02, 0x00, 0x01, 0x07
+    };
+    const uint8_t sel_resp_ok[] = {
+        0x02, 0x03, 0x00, 0x22, 0x00, 0x07, 0x00,
+        0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    const uint8_t act_resp_ok[] = {
+        0x02, 0x04, 0x00, 0x27, 0x00, 0x07, 0x00,
+        0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    const uint8_t act_ind_wrong_tok[] = {
+        0x04, 0x00, 0x00, 0x27, 0x00, 0x0C, 0x00,
+        0x01, 0x02, 0x00, 0x01, 0x00,
+        0x10, 0x04, 0x00, 0x99, 0x99, 0x99, 0x99
+    };
+    const uint8_t act_ind_ok[] = {
+        0x04, 0x00, 0x00, 0x27, 0x00, 0x0C, 0x00,
+        0x01, 0x02, 0x00, 0x00, 0x00,
+        0x10, 0x04, 0x00, 0x01, 0x02, 0x57, 0x56
+    };
+
+    /* 场景 A：完整成功闭环（含路过错配 token IND，必须跳过并最终匹配 0x56570201） */
+    if (send(pdc_sv[1], pdc_f_ok, sizeof(pdc_f_ok), 0) < 0 ||
+        send(pdc_sv[1], pdc_f_sel_ok, sizeof(pdc_f_sel_ok), 0) < 0 ||
+        send(pdc_sv[1], sel_resp_ok, sizeof(sel_resp_ok), 0) < 0 ||
+        send(pdc_sv[1], sel_ind_clean, sizeof(sel_ind_clean), 0) < 0 ||
+        send(pdc_sv[1], act_resp_ok, sizeof(act_resp_ok), 0) < 0 ||
+        send(pdc_sv[1], act_ind_wrong_tok, sizeof(act_ind_wrong_tok), 0) < 0 ||
+        send(pdc_sv[1], act_ind_ok, sizeof(act_ind_ok), 0) < 0) {
+        close(pdc_sv[0]); close(pdc_sv[1]);
+        fprintf(stderr, "FAIL T20 preload happy path\n");
+        return 1;
+    }
+    if (qmi_pdc_refresh_single_sub_on_fd(pdc_sv[0], NULL, 1U, 1) != 0) {
+        close(pdc_sv[0]); close(pdc_sv[1]);
+        fprintf(stderr, "FAIL T20 happy path refresh failed\n");
+        return 1;
+    }
+    /* 验证对端按顺序收到 4 个请求：0x001F(0x0027), 0x001F(0x0022), 0x0022, 0x0027 */
+    uint16_t exp_msgs[4] = {
+        QMI_PDC_MSG_GET_SUPPORTED_FIELDS, QMI_PDC_MSG_GET_SUPPORTED_FIELDS,
+        QMI_PDC_MSG_GET_SELECTED_CONFIG, QMI_PDC_MSG_ACTIVATE_CONFIG
+    };
+    for (int qi = 0; qi < 4; qi++) {
+        uint8_t rxq[128];
+        ssize_t rn = recv(pdc_sv[1], rxq, sizeof(rxq), 0);
+        if (rn < (ssize_t)sizeof(struct qmi_msg_hdr) || read_le16(rxq + 3) != exp_msgs[qi]) {
+            close(pdc_sv[0]); close(pdc_sv[1]);
+            fprintf(stderr, "FAIL T20 expected req[%d]=0x%04x\n", qi, exp_msgs[qi]);
+            return 1;
+        }
+    }
+
+    /* 场景 B：存在 pending_config_id 时必须安全降级返回 -3，且绝不能发出 0x0027 */
+    if (send(pdc_sv[1], pdc_f_ok, sizeof(pdc_f_ok), 0) < 0 ||
+        send(pdc_sv[1], pdc_f_sel_ok, sizeof(pdc_f_sel_ok), 0) < 0 ||
+        send(pdc_sv[1], sel_resp_ok, sizeof(sel_resp_ok), 0) < 0 ||
+        send(pdc_sv[1], sel_ind_pending, sizeof(sel_ind_pending), 0) < 0) {
+        close(pdc_sv[0]); close(pdc_sv[1]);
+        fprintf(stderr, "FAIL T20 preload pending path\n");
+        return 1;
+    }
+    if (qmi_pdc_refresh_single_sub_on_fd(pdc_sv[0], NULL, 1U, 1) != -3) {
+        close(pdc_sv[0]); close(pdc_sv[1]);
+        fprintf(stderr, "FAIL T20 pending config must return -3\n");
+        return 1;
+    }
+    /* 对端只能收到 3 个请求（两个 0x001F + 一个 0x0022），第 4 次非阻塞读必须为空（未发 0x0027） */
+    for (int qi = 0; qi < 3; qi++) {
+        uint8_t rxq[128];
+        ssize_t rn = recv(pdc_sv[1], rxq, sizeof(rxq), 0);
+        if (rn < (ssize_t)sizeof(struct qmi_msg_hdr) || read_le16(rxq + 3) != exp_msgs[qi]) {
+            close(pdc_sv[0]); close(pdc_sv[1]);
+            fprintf(stderr, "FAIL T20 pending path req[%d] mismatch\n", qi);
+            return 1;
+        }
+    }
+    uint8_t extra_pkt[64];
+    if (recv(pdc_sv[1], extra_pkt, sizeof(extra_pkt), MSG_DONTWAIT) >= 0) {
+        close(pdc_sv[0]); close(pdc_sv[1]);
+        fprintf(stderr, "FAIL T20 pending path must NOT send ACTIVATE_CONFIG\n");
+        return 1;
+    }
+    close(pdc_sv[0]);
+    close(pdc_sv[1]);
+
+    printf("SELF-TEST PASSED: all 20 INI/SE/S2B/Offload merge, EFS2 Item PUT/GET, diagchar ABI/SIGALRM/lock, diag-router & QMI VS/PDC/NAS cases OK\n");
     return 0;
 }
 
@@ -4401,11 +5081,13 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    /* refresh-probe 为纯无副作用、无锁探测：检查 QRTR 是否在线暴露 QMI_VS (0xe5) 热刷新服务 */
+    /* refresh-probe 为纯无副作用、无锁探测：优先检查 QMI_VS (0xe5)，未在线时回退检查标准 QMI_PDC (0x24) REFRESH_ONLY */
     if (strcmp(cmd, "refresh-probe") == 0) {
-        int pr = qrtr_probe_qmi_vs();
-        if (pr > 0) {
+        int pr = qrtr_probe_refresh_capability();
+        if (pr == 1) {
             printf("REFRESH=qmi_vs\n");
+        } else if (pr == 2) {
+            printf("REFRESH=qmi_pdc\n");
         } else if (pr == 0) {
             printf("REFRESH=unsupported\n");
         } else {

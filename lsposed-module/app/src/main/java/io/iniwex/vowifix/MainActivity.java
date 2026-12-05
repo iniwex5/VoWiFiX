@@ -732,7 +732,10 @@ public class MainActivity extends Activity {
         }
 
         String bbText = TextUtils.isEmpty(snap.baseband) ? "未就绪" : snap.baseband;
-        tvBaseband.setText("基带: " + bbText);
+        String refreshSuffix = (snap.hasRoot && snap.binaryAvailable)
+                ? "  ·  热刷新: " + snap.getHotRefreshLabel()
+                : "";
+        tvBaseband.setText("基带: " + bbText + refreshSuffix);
 
         suppressSwitchEvent = true;
         switchWatcher.setChecked(snap.hasRoot ? snap.watcherEnabled : false);
@@ -1154,6 +1157,17 @@ public class MainActivity extends Activity {
                         + "HAS_SIM_CHG=0\n"
                         + "echo \"$SIM_OUT\" | grep -q 'SIMINFO_NORMALIZED=' && HAS_SIM_CHG=1\n"
                         + "if [ \"$HAS_EFS_CHG\" -eq 1 ]; then\n"
+                        + "  CHG_S0=0\n"
+                        + "  CHG_S1=0\n"
+                        + "  printf '%s\\n' \"$OUT\" | grep -qE '(/efsprofiles/overideconfig|/nv/item_files/ims/qp_ims_service_enablement_config|/data/iwlan_s2b_config\\.xml|/nv/item_files/data/wlan_config/wlan_offload_config) ->' && CHG_S0=1\n"
+                        + "  printf '%s\\n' \"$OUT\" | grep -q '_Subscription01 ->' && CHG_S1=1\n"
+                        + "  if [ \"$CHG_S0\" -eq 1 ] && [ \"$CHG_S1\" -eq 0 ]; then\n"
+                        + "    REFRESH_TARGET='slot0'\n"
+                        + "  elif [ \"$CHG_S0\" -eq 0 ] && [ \"$CHG_S1\" -eq 1 ]; then\n"
+                        + "    REFRESH_TARGET='slot1'\n"
+                        + "  else\n"
+                        + "    REFRESH_TARGET='all'\n"
+                        + "  fi\n"
                         + "  echo 'VOWIFIX_PHASE:WAIT_FLUSH_6S'\n"
                         + "  sleep 6\n"
                         + "  if dumpsys telephony.registry 2>/dev/null | grep -qE 'mCallState=[12]'; then\n"
@@ -1161,10 +1175,10 @@ public class MainActivity extends Activity {
                         + "    exit 2\n"
                         + "  fi\n"
                         + "  echo 'VOWIFIX_PHASE:REFRESH_START'\n"
-                        + "  ROUT=$(\"$BIN\" refresh --no-lock 2>&1)\n"
+                        + "  ROUT=$(\"$BIN\" refresh \"$REFRESH_TARGET\" --no-lock 2>&1)\n"
                         + "  RRC=$?\n"
                         + "  printf '%s\\n' \"$ROUT\"\n"
-                        + "  echo \"[$(date '+%Y-%m-%d %H:%M:%S')] INFO: [manual] refresh RRC=$RRC | $(echo \"$ROUT\" | tr '\\n' '; ')\" >> '" + RootShell.LOG_PATH + "'\n"
+                        + "  echo \"[$(date '+%Y-%m-%d %H:%M:%S')] INFO: [manual] refresh target=$REFRESH_TARGET RRC=$RRC | $(echo \"$ROUT\" | tr '\\n' '; ')\" >> '" + RootShell.LOG_PATH + "'\n"
                         + "  if [ \"$RRC\" -eq 98 ] || printf '%s\\n' \"$ROUT\" | grep -q 'EFS_REFRESH_UNSUPPORTED=1'; then\n"
                         + "    echo 'VOWIFIX_EFS_NEED_REBOOT=1'\n"
                         + "    exit 0\n"
@@ -1302,6 +1316,17 @@ public class MainActivity extends Activity {
                     + "echo \"[$(date '+%Y-%m-%d %H:%M:%S')] INFO: [manual] restore RC=$PRC | $(echo \"$OUT\" | tr '\\n' '; ')\" >> '" + RootShell.LOG_PATH + "'\n"
                     + "[ \"$PRC\" -eq 0 ] || exit $PRC\n"
                     + "if echo \"$OUT\" | grep -qE 'CHANGED=[1-9]'; then\n"
+                    + "  CHG_S0=0\n"
+                    + "  CHG_S1=0\n"
+                    + "  printf '%s\\n' \"$OUT\" | grep -qE '(/efsprofiles/overideconfig|/nv/item_files/ims/qp_ims_service_enablement_config|/data/iwlan_s2b_config\\.xml|/nv/item_files/data/wlan_config/wlan_offload_config) <-' && CHG_S0=1\n"
+                    + "  printf '%s\\n' \"$OUT\" | grep -q '_Subscription01 <-' && CHG_S1=1\n"
+                    + "  if [ \"$CHG_S0\" -eq 1 ] && [ \"$CHG_S1\" -eq 0 ]; then\n"
+                    + "    REFRESH_TARGET='slot0'\n"
+                    + "  elif [ \"$CHG_S0\" -eq 0 ] && [ \"$CHG_S1\" -eq 1 ]; then\n"
+                    + "    REFRESH_TARGET='slot1'\n"
+                    + "  else\n"
+                    + "    REFRESH_TARGET='all'\n"
+                    + "  fi\n"
                     + "  echo 'VOWIFIX_PHASE:WAIT_FLUSH_6S'\n"
                     + "  sleep 6\n"
                     + (allowRefresh
@@ -1309,10 +1334,10 @@ public class MainActivity extends Activity {
                     + "    echo 'ERR_CALL_DURING_WAIT'; exit 2\n"
                     + "  fi\n"
                     + "  echo 'VOWIFIX_PHASE:REFRESH_START'\n"
-                    + "  ROUT=$(\"$BIN\" refresh --no-lock 2>&1)\n"
+                    + "  ROUT=$(\"$BIN\" refresh \"$REFRESH_TARGET\" --no-lock 2>&1)\n"
                     + "  RRC=$?\n"
                     + "  printf '%s\\n' \"$ROUT\"\n"
-                    + "  echo \"[$(date '+%Y-%m-%d %H:%M:%S')] INFO: [manual] post-restore refresh RRC=$RRC | $(echo \"$ROUT\" | tr '\\n' '; ')\" >> '" + RootShell.LOG_PATH + "'\n"
+                    + "  echo \"[$(date '+%Y-%m-%d %H:%M:%S')] INFO: [manual] post-restore refresh target=$REFRESH_TARGET RRC=$RRC | $(echo \"$ROUT\" | tr '\\n' '; ')\" >> '" + RootShell.LOG_PATH + "'\n"
                     + "  if [ \"$RRC\" -eq 98 ] || printf '%s\\n' \"$ROUT\" | grep -q 'EFS_REFRESH_UNSUPPORTED=1'; then\n"
                     + "    echo 'VOWIFIX_RESTORE_NEED_REBOOT=1'\n"
                     + "    exit 0\n"
@@ -1383,7 +1408,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (r.stdout.contains("VOWIFIX_EFS_NEED_REBOOT=1")) {
-            setBusy(false, "EFS 已写入并完成 6s 落盘，当前基带不支持免重启热刷新（无 QMI_VS 0xe5），请重启手机 1 次生效");
+            setBusy(false, "EFS 已写入并完成 6s 落盘，当前基带不支持免重启热刷新（无可用 QMI_VS/QMI_PDC 仅刷新能力），请重启手机 1 次生效");
             refreshStateAsync(true, false, true);
             return;
         }
@@ -1399,7 +1424,7 @@ public class MainActivity extends Activity {
         }
         if (r.exitCode == RootShell.EXIT_REFRESH_UNSUPPORTED
                 || r.stdout.contains("EFS_REFRESH_UNSUPPORTED=1")) {
-            setBusy(false, "当前基带未提供 QMI_VS (0xe5) 服务，不支持免重启热刷新；修改 EFS 后重启手机 1 次即可生效");
+            setBusy(false, "当前基带无可用 QMI_VS / QMI_PDC 仅刷新能力（或存在待生效 MBN），修改 EFS 后请重启手机 1 次生效");
             refreshStateAsync(false, true, true);
             return;
         }
@@ -1412,14 +1437,16 @@ public class MainActivity extends Activity {
 
         if (refreshed) {
             boolean hasDiag = latestSnapshot != null && latestSnapshot.hasDiagBackend();
+            boolean usedPdc = r.stdout.contains("method=qmi_pdc");
             boolean offloadUpdated = r.stdout.contains("OFFLOAD_UPDATED=1") || r.stdout.contains("OFFLOAD_UPDATED=2");
+            String via = usedPdc ? "（QMI PDC）" : "";
             String msg;
             if (!hasDiag) {
-                msg = actionName + "完成（已校准 siminfo 并触发 QRTR 基带重载）";
+                msg = actionName + "完成（已校准 siminfo 并触发 QRTR 基带重载" + via + "）";
             } else if (offloadUpdated) {
-                msg = actionName + "完成，已解锁 WLAN Offload（若热刷新后未立即注册 VoWiFi，请重启手机 1 次）";
+                msg = actionName + "完成，已解锁 WLAN Offload 并触发热刷新" + via + "（约 10~20 秒重注册，若未生效请重启 1 次）";
             } else {
-                msg = actionName + "完成，基带正在重注册（20 秒后自动刷新 EFS 状态）";
+                msg = actionName + "完成，基带正在重注册" + via + "（20 秒后自动刷新 EFS 状态）";
             }
             setBusy(false, msg);
             refreshStateAsync(false, true);
