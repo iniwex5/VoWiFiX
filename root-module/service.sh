@@ -288,16 +288,20 @@ run_locked_qmi_refresh() {
     ROUT=$("$BIN" refresh "$r_target" --no-lock 2>&1)
     RRC=$?
     log_msg "INFO: [$r_reason] refresh target=$r_target RRC=$RRC | $(echo "$ROUT" | tr '\n' '; ')"
+    if [ "$RRC" -eq 98 ] || printf '%s\n' "$ROUT" | grep -q 'EFS_REFRESH_UNSUPPORTED=1'; then
+        if printf '%s\n' "$ROUT" | grep -q 'EFS_REFRESH_PARTIAL=1'; then
+            log_msg "INFO: [$r_reason] partial hot refresh completed (target=$r_target); remaining slot unsupported/pending, reboot device once to fully apply"
+        else
+            log_msg "INFO: [$r_reason] hot refresh unsupported on this baseband (no usable QMI_VS/QMI_PDC refresh); EFS changes synced, reboot device once to take effect"
+        fi
+        return 40
+    fi
     if [ "$RRC" -eq 0 ]; then
         case "$r_target" in
             slot0) return 10 ;;
             slot1) return 11 ;;
             *) return 12 ;;
         esac
-    fi
-    if [ "$RRC" -eq 98 ] || printf '%s\n' "$ROUT" | grep -q 'EFS_REFRESH_UNSUPPORTED=1'; then
-        log_msg "INFO: [$r_reason] hot refresh unsupported on this baseband (no usable QMI_VS/QMI_PDC refresh); EFS changes synced, reboot device once to take effect"
-        return 40
     fi
     return 1
 }
@@ -452,16 +456,20 @@ apply_patch_and_refresh() {
                 ROUT=$("$BIN" refresh "$REFRESH_TARGET" --no-lock 2>&1)
                 RRC=$?
                 log_msg "INFO: [$reason] deferred refresh target=$REFRESH_TARGET RRC=$RRC | $(echo "$ROUT" | tr '\n' '; ')"
+                if [ "$RRC" -eq 98 ] || printf '%s\n' "$ROUT" | grep -q 'EFS_REFRESH_UNSUPPORTED=1'; then
+                    if printf '%s\n' "$ROUT" | grep -q 'EFS_REFRESH_PARTIAL=1'; then
+                        log_msg "INFO: [$reason] deferred partial hot refresh completed (target=$REFRESH_TARGET); remaining slot unsupported/pending, reboot device once to fully apply"
+                    else
+                        log_msg "INFO: [$reason] hot refresh unsupported on this baseband (no usable QMI_VS/QMI_PDC refresh); EFS changes synced, reboot device once to take effect"
+                    fi
+                    exit 40
+                fi
                 if [ "$RRC" -eq 0 ]; then
                     case "$REFRESH_TARGET" in
                         slot0) exit 10 ;;
                         slot1) exit 11 ;;
                         *) exit 12 ;;
                     esac
-                fi
-                if [ "$RRC" -eq 98 ] || printf '%s\n' "$ROUT" | grep -q 'EFS_REFRESH_UNSUPPORTED=1'; then
-                    log_msg "INFO: [$reason] hot refresh unsupported on this baseband (no usable QMI_VS/QMI_PDC refresh); EFS changes synced, reboot device once to take effect"
-                    exit 40
                 fi
                 exit 1
             ) 8>&-

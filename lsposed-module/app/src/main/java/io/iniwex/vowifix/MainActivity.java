@@ -1241,6 +1241,22 @@ public class MainActivity extends Activity {
         });
     }
 
+    private String buildRefreshSlotChoiceLabel(int slotIndex) {
+        int slotNo = slotIndex + 1;
+        String arg = (slotIndex == 0) ? "slot0" : "slot1";
+        if (latestSnapshot == null || latestSnapshot.slots == null || slotIndex >= latestSnapshot.slots.length
+                || latestSnapshot.slots[slotIndex] == null) {
+            return "卡 " + slotNo + " (" + arg + ")";
+        }
+        TelephonyProbe.SlotSnapshot s = latestSnapshot.slots[slotIndex];
+        if (s.isSimAbsent()) {
+            return "卡 " + slotNo + " (" + arg + ") · 未插卡";
+        }
+        String alpha = s.simAlpha.isEmpty() ? "未知运营商" : s.simAlpha;
+        String plmn = s.simNumeric.isEmpty() ? "" : " (" + s.simNumeric + ")";
+        return "卡 " + slotNo + " · " + alpha + plmn;
+    }
+
     private void onRefreshModemClicked() {
         if (busy || latestSnapshot == null || !latestSnapshot.hasRoot || !latestSnapshot.binaryAvailable) {
             return;
@@ -1251,7 +1267,36 @@ public class MainActivity extends Activity {
             return;
         }
 
-        setBusy(true, "正在检查通话状态并触发基带热刷新...");
+        final String[] targets = new String[]{"slot0", "slot1", "all"};
+        final String[] items = new String[]{
+                buildRefreshSlotChoiceLabel(0) + "（仅刷新卡 1）",
+                buildRefreshSlotChoiceLabel(1) + "（仅刷新卡 2）",
+                "全部活跃卡槽 (all)"
+        };
+        final String[] actionNames = new String[]{"卡 1 基带热刷新", "卡 2 基带热刷新", "双卡基带热刷新"};
+
+        new AlertDialog.Builder(this)
+                .setTitle("选择要热刷新的卡槽")
+                .setItems(items, (dialog, which) -> {
+                    if (which >= 0 && which < targets.length) {
+                        executeStandaloneRefresh(targets[which], actionNames[which]);
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void executeStandaloneRefresh(String targetArg, String actionTitle) {
+        if (busy || latestSnapshot == null || !latestSnapshot.hasRoot || !latestSnapshot.binaryAvailable) {
+            return;
+        }
+        long remainCooldown = getRemainingRefreshCooldownSec();
+        if (remainCooldown > 0) {
+            showProgressNotice("冷却保护中：请等待 " + remainCooldown + "s 后再试，避免连续刷新打断基带");
+            return;
+        }
+
+        setBusy(true, "正在检查通话状态并触发" + actionTitle + "...");
         worker.execute(() -> {
             if (TelephonyProbe.isCallActive()) {
                 mainHandler.post(() -> {
@@ -1264,15 +1309,18 @@ public class MainActivity extends Activity {
 
             String inner = RootShell.resolveBinarySnippet()
                     + "[ -n \"$BIN\" ] || { echo 'ERR_NO_BIN'; exit 1; }\n"
-                    + "ROUT=$(\"$BIN\" refresh --no-lock 2>&1)\n"
+                    + "ROUT=$(\"$BIN\" refresh " + targetArg + " --no-lock 2>&1)\n"
                     + "RRC=$?\n"
                     + "printf '%s\\n' \"$ROUT\"\n"
-                    + "echo \"[$(date '+%Y-%m-%d %H:%M:%S')] INFO: [manual] standalone refresh RRC=$RRC | $(echo \"$ROUT\" | tr '\\n' '; ')\" >> '" + RootShell.LOG_PATH + "'\n"
+                    + "echo \"[$(date '+%Y-%m-%d %H:%M:%S')] INFO: [manual] standalone refresh target=" + targetArg + " RRC=$RRC | $(echo \"$ROUT\" | tr '\\n' '; ')\" >> '" + RootShell.LOG_PATH + "'\n"
+                    + "if [ \"$RRC\" -eq 98 ] || printf '%s\\n' \"$ROUT\" | grep -q 'EFS_REFRESH_UNSUPPORTED=1'; then\n"
+                    + "  exit 98\n"
+                    + "fi\n"
                     + "[ \"$RRC\" -eq 0 ] && echo 'VOWIFIX_REFRESHED=1'\n"
                     + "exit $RRC\n";
 
             RootShell.Result r = RootShell.execRoot(RootShell.wrapWithDiagLock(inner), 35);
-            mainHandler.post(() -> finishModemTx(r, "基带热刷新"));
+            mainHandler.post(() -> finishModemTx(r, actionTitle));
         });
     }
 
@@ -1407,13 +1455,18 @@ public class MainActivity extends Activity {
             refreshStateAsync(false, false, true);
             return;
         }
+        boolean partialRefresh = r.stdout.contains("EFS_REFRESH_PARTIAL=1");
         if (r.stdout.contains("VOWIFIX_EFS_NEED_REBOOT=1")) {
-            setBusy(false, "EFS 已写入并完成 6s 落盘，当前基带不支持免重启热刷新（无可用 QMI_VS/QMI_PDC 仅刷新能力），请重启手机 1 次生效");
+            setBusy(false, partialRefresh
+                    ? "EFS 已写入并完成 6s 落盘，部分卡槽已完成热刷新，另有卡槽不支持或存在待生效配置，请重启手机 1 次生效"
+                    : "EFS 已写入并完成 6s 落盘，当前基带不支持免重启热刷新（无可用 QMI_VS/QMI_PDC 仅刷新能力），请重启手机 1 次生效");
             refreshStateAsync(true, false, true);
             return;
         }
         if (r.stdout.contains("VOWIFIX_RESTORE_NEED_REBOOT=1")) {
-            setBusy(false, "已还原原始 EFS 备份并完成 6s 落盘，当前基带不支持免重启热刷新，请重启手机 1 次生效");
+            setBusy(false, partialRefresh
+                    ? "已还原原始 EFS 备份并完成 6s 落盘，部分卡槽已完成热刷新，另有卡槽不支持或存在待生效配置，请重启手机 1 次生效"
+                    : "已还原原始 EFS 备份并完成 6s 落盘，当前基带不支持免重启热刷新，请重启手机 1 次生效");
             refreshStateAsync(true, false, true);
             return;
         }
@@ -1424,7 +1477,9 @@ public class MainActivity extends Activity {
         }
         if (r.exitCode == RootShell.EXIT_REFRESH_UNSUPPORTED
                 || r.stdout.contains("EFS_REFRESH_UNSUPPORTED=1")) {
-            setBusy(false, "当前基带无可用 QMI_VS / QMI_PDC 仅刷新能力（或存在待生效 MBN），修改 EFS 后请重启手机 1 次生效");
+            setBusy(false, partialRefresh
+                    ? actionName + "部分完成：已有卡槽刷新成功，但另一卡槽不支持或存在待生效 MBN，请重启手机 1 次生效"
+                    : "当前基带无可用 QMI_VS / QMI_PDC 仅刷新能力（或存在待生效 MBN），修改 EFS 后请重启手机 1 次生效");
             refreshStateAsync(false, true, true);
             return;
         }

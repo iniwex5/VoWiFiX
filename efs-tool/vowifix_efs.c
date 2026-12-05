@@ -121,6 +121,11 @@
 #define QMI_HDR_FLAG_IND 0x04U
 #define MCFG_TYPE_SW 1U
 #define MCFG_ACTIVATION_REFRESH_ONLY 1U
+#define QMI_REFRESH_RC_OK 0
+#define QMI_REFRESH_RC_ERR (-1)
+#define QMI_REFRESH_RC_SKIP (-2)
+#define QMI_REFRESH_RC_UNSUPPORTED (-3)
+#define QMI_REFRESH_RC_GLOBAL_UNSUPPORTED (-4)
 
 typedef enum {
     REFRESH_SLOT_ALL = -1,
@@ -2861,7 +2866,7 @@ static int qmi_pdc_refresh_single_sub_on_fd(int fd, const struct sockaddr_qrtr_u
         printf("EFS_REFRESH_UNSUPPORTED=1 reason=pdc_fields_unsupported sub=%u\n", subs_id);
         fprintf(stderr, "QMI_PDC(sub=%u) unsupported fields (probe=%d act_mask=0x%02x sel_mask=0x%02x)\n",
                 subs_id, probe_rc, act_mask, sel_mask);
-        return -3;
+        return (probe_rc == 0) ? QMI_REFRESH_RC_GLOBAL_UNSUPPORTED : QMI_REFRESH_RC_UNSUPPORTED;
     }
 
     int sel_has_slot = (sel_mask & QMI_PDC_SEL_FIELD_SLOT_ID) != 0U;
@@ -2994,10 +2999,10 @@ static int qmi_trigger_pdc_single_sub_refresh(uint32_t subs_id, int strict_sub) 
         int err = errno;
         if (qrtr_is_unsupported_errno(err)) {
             printf("EFS_REFRESH_UNSUPPORTED=1 reason=qrtr_unsupported\n");
-            return -3;
+            return QMI_REFRESH_RC_GLOBAL_UNSUPPORTED;
         }
         fprintf(stderr, "socket(AF_QIPCRTR) failed: %s\n", strerror(err));
-        return -1;
+        return QMI_REFRESH_RC_ERR;
     }
     struct timeval tv;
     tv.tv_sec = 5;
@@ -3011,7 +3016,7 @@ static int qmi_trigger_pdc_single_sub_refresh(uint32_t subs_id, int strict_sub) 
         fprintf(stderr, "QRTR services 0x%x & 0x%x not online (hot refresh unsupported; reboot required)\n",
                 QMI_VS_SERVICE_ID, QMI_PDC_SERVICE_ID);
         close(fd);
-        return -3;
+        return QMI_REFRESH_RC_GLOBAL_UNSUPPORTED;
     }
     if (lrc != 0) {
         fprintf(stderr, "QRTR service 0x%x lookup failed\n", QMI_PDC_SERVICE_ID);
@@ -3112,10 +3117,10 @@ static int qmi_trigger_single_sub_refresh(uint32_t subs_id, uint32_t config_type
         if (qrtr_is_unsupported_errno(err)) {
             printf("EFS_REFRESH_UNSUPPORTED=1 reason=qrtr_unsupported\n");
             fprintf(stderr, "AF_QIPCRTR not supported by kernel (hot refresh unsupported; reboot required)\n");
-            return -3;
+            return QMI_REFRESH_RC_GLOBAL_UNSUPPORTED;
         }
         fprintf(stderr, "socket(AF_QIPCRTR) failed: %s\n", strerror(err));
-        return -1;
+        return QMI_REFRESH_RC_ERR;
     }
 
     struct timeval tv;
@@ -3133,7 +3138,7 @@ static int qmi_trigger_single_sub_refresh(uint32_t subs_id, uint32_t config_type
         printf("EFS_REFRESH_UNSUPPORTED=1 reason=qmi_vs_offline service=0x%x\n", QMI_VS_SERVICE_ID);
         fprintf(stderr, "QRTR service 0x%x not online (hot refresh unsupported on this baseband; reboot required)\n",
                 QMI_VS_SERVICE_ID);
-        return -3;
+        return QMI_REFRESH_RC_GLOBAL_UNSUPPORTED;
     }
     if (lrc != 0) {
         fprintf(stderr, "QRTR service 0x%x not online\n", QMI_VS_SERVICE_ID);
@@ -3228,27 +3233,54 @@ static int parse_refresh_slot(const char *arg, refresh_slot_opt_t *out) {
     return -1;
 }
 
+/* 对称汇总 refresh all 模式下双槽执行结果：
+ * - 保留「一槽成功(0) + 另一槽无活动配置跳过(-2)」返回成功(0)的语义；
+ * - 任一已执行槽位返回不支持/有pending/被拒(-3/-4)时绝不静默吞掉，统一返回 -3（CLI 退 98），并在另一槽成功时置 *out_partial=1；
+ * - 否则任一槽位通信失败(-1)时返回 -1（CLI 退 1），并在另一槽成功时置 *out_partial=1；
+ * - 双槽均跳过(-2)时返回 -3（无活动配置）。 */
+static int qmi_combine_dual_slot_refresh_rc(int rc0, int rc1, int *out_partial) {
+    int any_ok = (rc0 == QMI_REFRESH_RC_OK || rc1 == QMI_REFRESH_RC_OK);
+    int any_unsup = (rc0 == QMI_REFRESH_RC_UNSUPPORTED || rc0 == QMI_REFRESH_RC_GLOBAL_UNSUPPORTED ||
+                     rc1 == QMI_REFRESH_RC_UNSUPPORTED || rc1 == QMI_REFRESH_RC_GLOBAL_UNSUPPORTED);
+    int any_err = (rc0 == QMI_REFRESH_RC_ERR || rc1 == QMI_REFRESH_RC_ERR);
+    if (out_partial) {
+        *out_partial = (any_ok && (any_unsup || any_err)) ? 1 : 0;
+    }
+    if (any_unsup) return QMI_REFRESH_RC_UNSUPPORTED;
+    if (any_err) return QMI_REFRESH_RC_ERR;
+    if (any_ok) return QMI_REFRESH_RC_OK;
+    return QMI_REFRESH_RC_UNSUPPORTED;
+}
+
 /* 通过纯内核 QRTR 按目标卡槽（slot0/slot1/all）依次绑定订阅并发送高通 MCFG/EFS 热刷新指令 */
 static int qmi_trigger_modem_efs_refresh(refresh_slot_opt_t slot_opt, uint32_t config_type, uint32_t activation_type) {
     if (slot_opt == REFRESH_SLOT_0) {
-        return qmi_trigger_single_sub_refresh(QMI_SUBS_PRIMARY, config_type, activation_type, 1);
+        int rc0 = qmi_trigger_single_sub_refresh(QMI_SUBS_PRIMARY, config_type, activation_type, 1);
+        return (rc0 == QMI_REFRESH_RC_GLOBAL_UNSUPPORTED) ? QMI_REFRESH_RC_UNSUPPORTED : rc0;
     }
     if (slot_opt == REFRESH_SLOT_1) {
-        return qmi_trigger_single_sub_refresh(QMI_SUBS_SECONDARY, config_type, activation_type, 1);
+        int rc1 = qmi_trigger_single_sub_refresh(QMI_SUBS_SECONDARY, config_type, activation_type, 1);
+        return (rc1 == QMI_REFRESH_RC_GLOBAL_UNSUPPORTED) ? QMI_REFRESH_RC_UNSUPPORTED : rc1;
     }
 
     int rc0 = qmi_trigger_single_sub_refresh(QMI_SUBS_PRIMARY, config_type, activation_type, 0);
-    if (rc0 == -3) {
-        return -3;
+    if (rc0 == QMI_REFRESH_RC_GLOBAL_UNSUPPORTED) {
+        return QMI_REFRESH_RC_UNSUPPORTED;
     }
-    if (rc0 == 0) {
+    if (rc0 == QMI_REFRESH_RC_OK) {
         /* 双卡依次刷新间预留 500ms 间隔，避免基带 MCFG 队列瞬时拥塞 */
         usleep(500 * 1000);
     }
     int rc1 = qmi_trigger_single_sub_refresh(QMI_SUBS_SECONDARY, config_type, activation_type, 0);
-    if (rc0 == 0 || rc1 == 0) return 0;
-    if (rc1 == -3) return -3;
-    return -1;
+    int partial = 0;
+    int combined = qmi_combine_dual_slot_refresh_rc(rc0, rc1, &partial);
+    if (partial) {
+        printf("EFS_REFRESH_PARTIAL=1 rc0=%d rc1=%d\n", rc0, rc1);
+    }
+    if (rc0 == QMI_REFRESH_RC_SKIP && rc1 == QMI_REFRESH_RC_SKIP) {
+        printf("EFS_REFRESH_UNSUPPORTED=1 reason=no_active_slot\n");
+    }
+    return combined;
 }
 
 /* ===================== QRTR / QMI NAS 只读蜂窝状态核验 ===================== */
@@ -4676,7 +4708,37 @@ static int run_self_tests(void) {
     close(pdc_sv[0]);
     close(pdc_sv[1]);
 
-    printf("SELF-TEST PASSED: all 20 INI/SE/S2B/Offload merge, EFS2 Item PUT/GET, diagchar ABI/SIGALRM/lock, diag-router & QMI VS/PDC/NAS cases OK\n");
+    /* 用例 21：refresh all 双槽对称汇总矩阵（保留空槽跳过语义，绝不吞掉已执行槽位的 -3/-1 降级或失败） */
+    int t21_part = -1;
+    if (qmi_combine_dual_slot_refresh_rc(QMI_REFRESH_RC_OK, QMI_REFRESH_RC_OK, &t21_part) != QMI_REFRESH_RC_OK || t21_part != 0) {
+        fprintf(stderr, "FAIL T21 (0, 0)\n"); return 1;
+    }
+    if (qmi_combine_dual_slot_refresh_rc(QMI_REFRESH_RC_OK, QMI_REFRESH_RC_SKIP, &t21_part) != QMI_REFRESH_RC_OK || t21_part != 0 ||
+        qmi_combine_dual_slot_refresh_rc(QMI_REFRESH_RC_SKIP, QMI_REFRESH_RC_OK, &t21_part) != QMI_REFRESH_RC_OK || t21_part != 0) {
+        fprintf(stderr, "FAIL T21 (0, -2) / (-2, 0) skip semantics\n"); return 1;
+    }
+    if (qmi_combine_dual_slot_refresh_rc(QMI_REFRESH_RC_OK, QMI_REFRESH_RC_UNSUPPORTED, &t21_part) != QMI_REFRESH_RC_UNSUPPORTED || t21_part != 1 ||
+        qmi_combine_dual_slot_refresh_rc(QMI_REFRESH_RC_UNSUPPORTED, QMI_REFRESH_RC_OK, &t21_part) != QMI_REFRESH_RC_UNSUPPORTED || t21_part != 1) {
+        fprintf(stderr, "FAIL T21 (0, -3) / (-3, 0) partial unsupported\n"); return 1;
+    }
+    if (qmi_combine_dual_slot_refresh_rc(QMI_REFRESH_RC_UNSUPPORTED, QMI_REFRESH_RC_SKIP, &t21_part) != QMI_REFRESH_RC_UNSUPPORTED || t21_part != 0 ||
+        qmi_combine_dual_slot_refresh_rc(QMI_REFRESH_RC_SKIP, QMI_REFRESH_RC_UNSUPPORTED, &t21_part) != QMI_REFRESH_RC_UNSUPPORTED || t21_part != 0) {
+        fprintf(stderr, "FAIL T21 (-3, -2) / (-2, -3)\n"); return 1;
+    }
+    if (qmi_combine_dual_slot_refresh_rc(QMI_REFRESH_RC_OK, QMI_REFRESH_RC_ERR, &t21_part) != QMI_REFRESH_RC_ERR || t21_part != 1 ||
+        qmi_combine_dual_slot_refresh_rc(QMI_REFRESH_RC_ERR, QMI_REFRESH_RC_OK, &t21_part) != QMI_REFRESH_RC_ERR || t21_part != 1) {
+        fprintf(stderr, "FAIL T21 (0, -1) / (-1, 0) partial error\n"); return 1;
+    }
+    if (qmi_combine_dual_slot_refresh_rc(QMI_REFRESH_RC_ERR, QMI_REFRESH_RC_UNSUPPORTED, &t21_part) != QMI_REFRESH_RC_UNSUPPORTED || t21_part != 0 ||
+        qmi_combine_dual_slot_refresh_rc(QMI_REFRESH_RC_UNSUPPORTED, QMI_REFRESH_RC_ERR, &t21_part) != QMI_REFRESH_RC_UNSUPPORTED || t21_part != 0) {
+        fprintf(stderr, "FAIL T21 (-1, -3) / (-3, -1)\n"); return 1;
+    }
+    if (qmi_combine_dual_slot_refresh_rc(QMI_REFRESH_RC_SKIP, QMI_REFRESH_RC_SKIP, &t21_part) != QMI_REFRESH_RC_UNSUPPORTED || t21_part != 0 ||
+        qmi_combine_dual_slot_refresh_rc(QMI_REFRESH_RC_GLOBAL_UNSUPPORTED, QMI_REFRESH_RC_OK, &t21_part) != QMI_REFRESH_RC_UNSUPPORTED || t21_part != 1) {
+        fprintf(stderr, "FAIL T21 (-2, -2) / (-4, 0)\n"); return 1;
+    }
+
+    printf("SELF-TEST PASSED: all 21 INI/SE/S2B/Offload merge, EFS2 Item PUT/GET, diagchar ABI/SIGALRM/lock, diag-router & QMI VS/PDC/NAS cases OK\n");
     return 0;
 }
 
