@@ -10,7 +10,7 @@ ROOT_MOD_DIR="$ROOT_DIR/root-module"
 BIN_OUT="$ROOT_MOD_DIR/system/bin/vowifix-efs"
 LSP_DIR="$ROOT_DIR/lsposed-module"
 
-VERSION="v1.0.15"
+VERSION="v1.0.16"
 ZIP_OUT="$DIST_DIR/VoWiFiX-${VERSION}.zip"
 APK_OUT="$DIST_DIR/VoWiFiX-LSPosed-${VERSION}.apk"
 
@@ -237,6 +237,193 @@ EOF
     log "apk_install.sh 6 项宿主 mock 单元测试全部通过"
 }
 
+# 校验 root-module/service.sh 刷新归类、部分成功冷却记账与观察期触发逻辑
+run_service_refresh_selftest() {
+    log "1c/3 运行 service.sh 刷新归类与部分成功冷却宿主 mock 单元测试..."
+    sh -n "$ROOT_MOD_DIR/service.sh"
+
+    (
+        local td
+        td="$(mktemp -d /tmp/vowifix-svc-test.XXXXXX)"
+        trap 'rm -rf "$td"' EXIT
+
+        # 仅抽取刷新状态与冷却相关纯函数片段（不执行守护主循环）
+        sed -n '/^LAST_REFRESH_TS_S0=0$/,/^# 串行执行：/p' "$ROOT_MOD_DIR/service.sh" | sed '$d' > "$td/refresh_lib.sh"
+        sh -n "$td/refresh_lib.sh"
+
+        cat > "$td/mock_bin.sh" <<'EOF'
+#!/bin/sh
+case "$VOWIFIX_MOCK_CASE" in
+    partial_0_m3)
+        echo "EFS_REFRESH_OK=1 method=qmi_pdc sub=0 slot=0 cfg=1 act=1"
+        echo "EFS_REFRESH_UNSUPPORTED=1 reason=pdc_pending_present sub=1"
+        echo "EFS_REFRESH_PARTIAL=1 rc0=0 rc1=-3"
+        exit 98
+        ;;
+    partial_m3_0)
+        echo "EFS_REFRESH_UNSUPPORTED=1 reason=pdc_pending_present sub=0"
+        echo "EFS_REFRESH_OK=1 method=qmi_pdc sub=1 slot=1 cfg=1 act=1"
+        echo "EFS_REFRESH_PARTIAL=1 rc0=-3 rc1=0"
+        exit 98
+        ;;
+    partial_0_m1)
+        echo "EFS_REFRESH_OK=1 method=qmi_pdc sub=0 slot=0 cfg=1 act=1"
+        echo "EFS_REFRESH_PARTIAL=1 rc0=0 rc1=-1"
+        exit 1
+        ;;
+    partial_m1_0)
+        echo "EFS_REFRESH_OK=1 method=qmi_pdc sub=1 slot=1 cfg=1 act=1"
+        echo "EFS_REFRESH_PARTIAL=1 rc0=-1 rc1=0"
+        exit 1
+        ;;
+    both_unsup)
+        echo "EFS_REFRESH_UNSUPPORTED=1 reason=pdc_pending_present sub=0"
+        echo "EFS_REFRESH_UNSUPPORTED=1 reason=pdc_pending_present sub=1"
+        exit 98
+        ;;
+    both_err)
+        echo "QMI refresh failed"
+        exit 1
+        ;;
+    ok_s0_skip_s1)
+        echo "EFS_REFRESH_OK=1 method=qmi_pdc sub=0 slot=0 cfg=1 act=1"
+        exit 0
+        ;;
+    ok_s1_skip_s0)
+        echo "EFS_REFRESH_OK=1 method=qmi_pdc sub=1 slot=1 cfg=1 act=1"
+        exit 0
+        ;;
+    ok_both)
+        echo "EFS_REFRESH_OK=1 method=qmi_vs sub=0 node=1 port=2 cfg=1 act=1"
+        echo "EFS_REFRESH_OK=1 method=qmi_vs sub=1 node=1 port=2 cfg=1 act=1"
+        exit 0
+        ;;
+    ok_slot1_only)
+        echo "EFS_REFRESH_OK=1 method=qmi_pdc sub=1 slot=1 cfg=1 act=1"
+        exit 0
+        ;;
+esac
+exit 1
+EOF
+        chmod +x "$td/mock_bin.sh"
+
+        sh -e -c '
+            LIB="$1"
+            BIN="$2"
+            LOGF="$3"
+            . "$LIB"
+            log_msg() { printf "%s\n" "$*" >> "$LOGF"; }
+            is_call_active() { return 1; }
+
+            assert_eq() {
+                if [ "$1" != "$2" ]; then
+                    echo "FAIL $3: expected=$2 actual=$1" >&2
+                    exit 1
+                fi
+            }
+
+            # 1. 0/-3：返回 41，仅记录 slot0 冷却并开启 20s 观察期
+            LAST_REFRESH_TS_S0=0; LAST_REFRESH_TS_S1=0; did_refresh=0
+            VOWIFIX_MOCK_CASE=partial_0_m3; export VOWIFIX_MOCK_CASE
+            rc=0; run_locked_qmi_refresh test all || rc=$?
+            assert_eq "$rc" 41 "0/-3 rc"
+            record_qmi_refresh_result "$rc"
+            assert_eq "$did_refresh" 1 "0/-3 did_refresh"
+            [ "$LAST_REFRESH_TS_S0" -gt 0 ] || { echo "FAIL 0/-3 S0 ts" >&2; exit 1; }
+            assert_eq "$LAST_REFRESH_TS_S1" 0 "0/-3 S1 ts"
+
+            # 紧接着重试 slot0 和 all 必须命中冷却(30/32)，而重试 slot1 允许执行
+            rc=0; run_locked_qmi_refresh test slot0 || rc=$?
+            assert_eq "$rc" 30 "0/-3 immediate retry slot0 cooldown"
+            rc=0; run_locked_qmi_refresh test all || rc=$?
+            assert_eq "$rc" 32 "0/-3 immediate retry all cooldown"
+            VOWIFIX_MOCK_CASE=ok_slot1_only; export VOWIFIX_MOCK_CASE
+            rc=0; run_locked_qmi_refresh test slot1 || rc=$?
+            assert_eq "$rc" 11 "0/-3 immediate retry slot1 allowed"
+
+            # 2. -3/0：返回 42，仅记录 slot1 冷却并开启 20s 观察期
+            LAST_REFRESH_TS_S0=0; LAST_REFRESH_TS_S1=0; did_refresh=0
+            VOWIFIX_MOCK_CASE=partial_m3_0; export VOWIFIX_MOCK_CASE
+            rc=0; run_locked_qmi_refresh test all || rc=$?
+            assert_eq "$rc" 42 "-3/0 rc"
+            record_qmi_refresh_result "$rc"
+            assert_eq "$did_refresh" 1 "-3/0 did_refresh"
+            assert_eq "$LAST_REFRESH_TS_S0" 0 "-3/0 S0 ts"
+            [ "$LAST_REFRESH_TS_S1" -gt 0 ] || { echo "FAIL -3/0 S1 ts" >&2; exit 1; }
+            rc=0; run_locked_qmi_refresh test slot1 || rc=$?
+            assert_eq "$rc" 31 "-3/0 immediate retry slot1 cooldown"
+            rc=0; run_locked_qmi_refresh test all || rc=$?
+            assert_eq "$rc" 32 "-3/0 immediate retry all cooldown"
+
+            # 3. 0/-1 与 -1/0：返回 51 / 52，仅记录成功槽并开启观察期
+            LAST_REFRESH_TS_S0=0; LAST_REFRESH_TS_S1=0; did_refresh=0
+            VOWIFIX_MOCK_CASE=partial_0_m1; export VOWIFIX_MOCK_CASE
+            rc=0; run_locked_qmi_refresh test all || rc=$?
+            assert_eq "$rc" 51 "0/-1 rc"
+            record_qmi_refresh_result "$rc"
+            assert_eq "$did_refresh" 1 "0/-1 did_refresh"
+            [ "$LAST_REFRESH_TS_S0" -gt 0 ] || { echo "FAIL 0/-1 S0 ts" >&2; exit 1; }
+            assert_eq "$LAST_REFRESH_TS_S1" 0 "0/-1 S1 ts"
+
+            LAST_REFRESH_TS_S0=0; LAST_REFRESH_TS_S1=0; did_refresh=0
+            VOWIFIX_MOCK_CASE=partial_m1_0; export VOWIFIX_MOCK_CASE
+            rc=0; run_locked_qmi_refresh test all || rc=$?
+            assert_eq "$rc" 52 "-1/0 rc"
+            record_qmi_refresh_result "$rc"
+            assert_eq "$did_refresh" 1 "-1/0 did_refresh"
+            assert_eq "$LAST_REFRESH_TS_S0" 0 "-1/0 S0 ts"
+            [ "$LAST_REFRESH_TS_S1" -gt 0 ] || { echo "FAIL -1/0 S1 ts" >&2; exit 1; }
+
+            # 4. -3/-3 与 -1/-1：返回 40 / 1，不更新冷却且不进入观察期
+            LAST_REFRESH_TS_S0=0; LAST_REFRESH_TS_S1=0; did_refresh=0
+            VOWIFIX_MOCK_CASE=both_unsup; export VOWIFIX_MOCK_CASE
+            rc=0; run_locked_qmi_refresh test all || rc=$?
+            assert_eq "$rc" 40 "both_unsup rc"
+            record_qmi_refresh_result "$rc"
+            assert_eq "$did_refresh" 0 "both_unsup did_refresh"
+            assert_eq "$LAST_REFRESH_TS_S0" 0 "both_unsup S0 ts"
+            assert_eq "$LAST_REFRESH_TS_S1" 0 "both_unsup S1 ts"
+
+            LAST_REFRESH_TS_S0=0; LAST_REFRESH_TS_S1=0; did_refresh=0
+            VOWIFIX_MOCK_CASE=both_err; export VOWIFIX_MOCK_CASE
+            rc=0; run_locked_qmi_refresh test all || rc=$?
+            assert_eq "$rc" 1 "both_err rc"
+            record_qmi_refresh_result "$rc"
+            assert_eq "$did_refresh" 0 "both_err did_refresh"
+
+            # 5. 0/-2、-2/0、0/0：按实际成功槽分别返回 10 / 11 / 12
+            LAST_REFRESH_TS_S0=0; LAST_REFRESH_TS_S1=0; did_refresh=0
+            VOWIFIX_MOCK_CASE=ok_s0_skip_s1; export VOWIFIX_MOCK_CASE
+            rc=0; run_locked_qmi_refresh test all || rc=$?
+            assert_eq "$rc" 10 "0/-2 rc"
+            record_qmi_refresh_result "$rc"
+            [ "$LAST_REFRESH_TS_S0" -gt 0 ] || { echo "FAIL 0/-2 S0 ts" >&2; exit 1; }
+            assert_eq "$LAST_REFRESH_TS_S1" 0 "0/-2 S1 ts"
+
+            LAST_REFRESH_TS_S0=0; LAST_REFRESH_TS_S1=0; did_refresh=0
+            VOWIFIX_MOCK_CASE=ok_s1_skip_s0; export VOWIFIX_MOCK_CASE
+            rc=0; run_locked_qmi_refresh test all || rc=$?
+            assert_eq "$rc" 11 "-2/0 rc"
+            record_qmi_refresh_result "$rc"
+            assert_eq "$LAST_REFRESH_TS_S0" 0 "-2/0 S0 ts"
+            [ "$LAST_REFRESH_TS_S1" -gt 0 ] || { echo "FAIL -2/0 S1 ts" >&2; exit 1; }
+
+            LAST_REFRESH_TS_S0=0; LAST_REFRESH_TS_S1=0; did_refresh=0
+            VOWIFIX_MOCK_CASE=ok_both; export VOWIFIX_MOCK_CASE
+            rc=0; run_locked_qmi_refresh test all || rc=$?
+            assert_eq "$rc" 12 "0/0 rc"
+            record_qmi_refresh_result "$rc"
+            [ "$LAST_REFRESH_TS_S0" -gt 0 ] || { echo "FAIL 0/0 S0 ts" >&2; exit 1; }
+            [ "$LAST_REFRESH_TS_S1" -gt 0 ] || { echo "FAIL 0/0 S1 ts" >&2; exit 1; }
+
+            # 6. 严格边界匹配（不误匹配 sub=01 或非行首）
+            assert_eq "$(parse_qmi_refresh_ok_mask "WARN: EFS_REFRESH_OK=1 sub=0" all)" 0 "non-bol ignored"
+            assert_eq "$(parse_qmi_refresh_ok_mask "EFS_REFRESH_OK=1 method=qmi_pdc sub=01" slot0)" 1 "fallback without sub=0/1"
+        ' sh "$td/refresh_lib.sh" "$td/mock_bin.sh" "$td/test.log"
+    )
+    log "service.sh 刷新归类与部分成功冷却宿主 mock 单元测试全部通过"
+}
+
 # 1. 宿主编译与 EFS 合并逻辑单元测试
 run_host_selftest() {
     log "1/3 编译宿主测试二进制并运行 --self-test..."
@@ -267,6 +454,7 @@ run_host_selftest() {
     trap - RETURN
 
     run_apk_install_selftest
+    run_service_refresh_selftest
 }
 
 # 2. 编译 LSPosed 插件与原生控制台 Release APK（先行构建，供后续打入一体化 Root 模块）

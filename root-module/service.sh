@@ -258,8 +258,76 @@ get_target_last_refresh_ts() {
     esac
 }
 
+# 解析单次 refresh 输出中实际成功的卡槽位掩码：0=无，1=仅slot0，2=仅slot1，3=双槽
+parse_qmi_refresh_ok_mask() {
+    p_out="$1"
+    p_target="$2"
+    p_mask=0
+    if printf '%s\n' "$p_out" | grep -qE '^EFS_REFRESH_OK=1([[:space:]].*)?[[:space:]]sub=0([[:space:]]|$)'; then
+        p_mask=$((p_mask | 1))
+    fi
+    if printf '%s\n' "$p_out" | grep -qE '^EFS_REFRESH_OK=1([[:space:]].*)?[[:space:]]sub=1([[:space:]]|$)'; then
+        p_mask=$((p_mask | 2))
+    fi
+    if [ "$p_mask" -eq 0 ] && printf '%s\n' "$p_out" | grep -qE '^EFS_REFRESH_OK=1([[:space:]]|$)'; then
+        case "$p_target" in
+            slot0) p_mask=1 ;;
+            slot1) p_mask=2 ;;
+            *) p_mask=3 ;;
+        esac
+    fi
+    echo "$p_mask"
+}
+
+# 依据 vowifix-efs refresh 的输出与退出码记录日志并归类返回码：
+# - 10/11/12=完全成功（按实际成功槽位分别为 slot0 / slot1 / 双槽）
+# - 40=完全不支持/被拒（无任何槽位成功，跳过 20s 观察期）
+# - 41/42/43=部分完成且另有槽位不支持/pending（低 2 位 1=slot0, 2=slot1, 3=双槽，更新成功槽冷却并进入 20s 观察期）
+# - 1=完全失败（无任何槽位成功）
+# - 51/52/53=部分失败（低 2 位 1=slot0, 2=slot1, 3=双槽，更新成功槽冷却并进入 20s 观察期）
+classify_qmi_refresh_result() {
+    c_reason="$1"
+    c_target="$2"
+    c_rrc="$3"
+    c_out="$4"
+    c_stage="${5:-}"
+    c_prefix=""
+    [ -n "$c_stage" ] && c_prefix="$c_stage "
+
+    c_ok_mask="$(parse_qmi_refresh_ok_mask "$c_out" "$c_target")"
+
+    if [ "$c_rrc" -eq 98 ] || printf '%s\n' "$c_out" | grep -q 'EFS_REFRESH_UNSUPPORTED=1'; then
+        if [ "$c_ok_mask" -ne 0 ] || printf '%s\n' "$c_out" | grep -q 'EFS_REFRESH_PARTIAL=1'; then
+            log_msg "INFO: [$c_reason] ${c_prefix}partial hot refresh completed (target=$c_target, ok_mask=$c_ok_mask); remaining slot unsupported/pending, reboot device once to fully apply"
+            [ "$c_ok_mask" -ne 0 ] && return $((40 + c_ok_mask))
+        else
+            log_msg "INFO: [$c_reason] hot refresh unsupported on this baseband (no usable QMI_VS/QMI_PDC refresh); EFS changes synced, reboot device once to take effect"
+        fi
+        return 40
+    fi
+    if [ "$c_rrc" -eq 0 ]; then
+        case "$c_ok_mask" in
+            1) return 10 ;;
+            2) return 11 ;;
+            3) return 12 ;;
+            *)
+                case "$c_target" in
+                    slot0) return 10 ;;
+                    slot1) return 11 ;;
+                    *) return 12 ;;
+                esac
+                ;;
+        esac
+    fi
+    if [ "$c_ok_mask" -ne 0 ]; then
+        log_msg "WARN: [$c_reason] ${c_prefix}partial hot refresh with slot error (target=$c_target, rrc=$c_rrc, ok_mask=$c_ok_mask)"
+        return $((50 + c_ok_mask))
+    fi
+    return 1
+}
+
 # 在持有 diag.lock 时按冷却与通话状态安全触发 QRTR QMI_VS / QMI_PDC 刷新：
-# 返回 10/11/12=已成功刷新(slot0/slot1/all)，20/21/22=通话中延后，30/31/32=冷却期释锁等待，40=基带不支持热刷新（无可用 QMI_VS/QMI_PDC 仅刷新能力，需重启生效），1=刷新失败
+# 返回 10/11/12=已成功刷新(slot0/slot1/all)，20/21/22=通话中延后，30/31/32=冷却期释锁等待，40=完全不支持，41..43=部分完成(含不支持/pending)，1=刷新失败，51..53=部分失败
 run_locked_qmi_refresh() {
     r_reason="$1"
     r_target="$2"
@@ -288,22 +356,31 @@ run_locked_qmi_refresh() {
     ROUT=$("$BIN" refresh "$r_target" --no-lock 2>&1)
     RRC=$?
     log_msg "INFO: [$r_reason] refresh target=$r_target RRC=$RRC | $(echo "$ROUT" | tr '\n' '; ')"
-    if [ "$RRC" -eq 98 ] || printf '%s\n' "$ROUT" | grep -q 'EFS_REFRESH_UNSUPPORTED=1'; then
-        if printf '%s\n' "$ROUT" | grep -q 'EFS_REFRESH_PARTIAL=1'; then
-            log_msg "INFO: [$r_reason] partial hot refresh completed (target=$r_target); remaining slot unsupported/pending, reboot device once to fully apply"
-        else
-            log_msg "INFO: [$r_reason] hot refresh unsupported on this baseband (no usable QMI_VS/QMI_PDC refresh); EFS changes synced, reboot device once to take effect"
-        fi
-        return 40
-    fi
-    if [ "$RRC" -eq 0 ]; then
-        case "$r_target" in
-            slot0) return 10 ;;
-            slot1) return 11 ;;
-            *) return 12 ;;
-        esac
-    fi
-    return 1
+    classify_qmi_refresh_result "$r_reason" "$r_target" "$RRC" "$ROUT"
+    return $?
+}
+
+# 根据子 shell 返回的刷新状态码更新实际成功卡槽的冷却时间戳并标记进入 20s 观察期
+record_qmi_refresh_result() {
+    case "$1" in
+        10|41|51)
+            LAST_REFRESH_TS_S0="$(date +%s)"
+            did_refresh=1
+            ;;
+        11|42|52)
+            LAST_REFRESH_TS_S1="$(date +%s)"
+            did_refresh=1
+            ;;
+        12|43|53)
+            now_ts="$(date +%s)"
+            LAST_REFRESH_TS_S0="$now_ts"
+            LAST_REFRESH_TS_S1="$now_ts"
+            did_refresh=1
+            ;;
+        40)
+            # 无任何卡槽完成热刷新，跳过 20s 复位观察期并保持重启生效提示
+            ;;
+    esac
 }
 
 # 串行执行：等通话空闲 -> 持 shared flock -> 合并 EFS + 校准 siminfo + 同步禁蜂窝规则 -> 有写入等待 6s 落盘或热插拔 CHANGED=0 定向刷新 -> QRTR 热刷新 -> 静候 20s 安全窗口
@@ -456,46 +533,14 @@ apply_patch_and_refresh() {
                 ROUT=$("$BIN" refresh "$REFRESH_TARGET" --no-lock 2>&1)
                 RRC=$?
                 log_msg "INFO: [$reason] deferred refresh target=$REFRESH_TARGET RRC=$RRC | $(echo "$ROUT" | tr '\n' '; ')"
-                if [ "$RRC" -eq 98 ] || printf '%s\n' "$ROUT" | grep -q 'EFS_REFRESH_UNSUPPORTED=1'; then
-                    if printf '%s\n' "$ROUT" | grep -q 'EFS_REFRESH_PARTIAL=1'; then
-                        log_msg "INFO: [$reason] deferred partial hot refresh completed (target=$REFRESH_TARGET); remaining slot unsupported/pending, reboot device once to fully apply"
-                    else
-                        log_msg "INFO: [$reason] hot refresh unsupported on this baseband (no usable QMI_VS/QMI_PDC refresh); EFS changes synced, reboot device once to take effect"
-                    fi
-                    exit 40
-                fi
-                if [ "$RRC" -eq 0 ]; then
-                    case "$REFRESH_TARGET" in
-                        slot0) exit 10 ;;
-                        slot1) exit 11 ;;
-                        *) exit 12 ;;
-                    esac
-                fi
-                exit 1
+                classify_qmi_refresh_result "$reason" "$REFRESH_TARGET" "$RRC" "$ROUT" "deferred"
+                exit $?
             ) 8>&-
         ) 8>"$LOCK_FILE"
         TX_RC=$?
     fi
 
-    case "$TX_RC" in
-        10)
-            LAST_REFRESH_TS_S0="$(date +%s)"
-            did_refresh=1
-            ;;
-        11)
-            LAST_REFRESH_TS_S1="$(date +%s)"
-            did_refresh=1
-            ;;
-        12)
-            now_ts="$(date +%s)"
-            LAST_REFRESH_TS_S0="$now_ts"
-            LAST_REFRESH_TS_S1="$now_ts"
-            did_refresh=1
-            ;;
-        40)
-            # 基带无 QMI_VS 0xe5 服务，跳过 20s 复位观察期并保持重启生效提示
-            ;;
-    esac
+    record_qmi_refresh_result "$TX_RC"
 
     if [ "$did_refresh" -eq 1 ]; then
         # 规程 B：基带刷新后等待 baseband 与 LOADED 恢复并再安静延迟 20 秒不碰 Diag 通道

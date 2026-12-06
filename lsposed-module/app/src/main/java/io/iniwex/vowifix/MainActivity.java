@@ -42,6 +42,9 @@ public class MainActivity extends Activity {
     private static final String NOTICE_LOADING_EFS = "正在读取双卡与 EFS 状态...";
     private static final long REFRESH_COOLDOWN_MS = 45_000L;
     private static final long POST_RESET_GUARD_MS = 20_000L;
+    static final int REFRESH_MASK_SLOT0 = 1;
+    static final int REFRESH_MASK_SLOT1 = 2;
+    static final int REFRESH_MASK_ALL = REFRESH_MASK_SLOT0 | REFRESH_MASK_SLOT1;
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -77,7 +80,7 @@ public class MainActivity extends Activity {
     private boolean busy = false;
     private boolean suppressSwitchEvent = false;
     private boolean firstResumeDone = false;
-    private long lastRefreshElapsedMs = 0L;
+    private final long[] lastSlotRefreshElapsedMs = new long[]{0L, 0L};
     private TelephonyProbe.FullSnapshot latestSnapshot;
     private Runnable countdownRunnable;
     private Runnable postRefreshAutoProbeRunnable;
@@ -641,8 +644,9 @@ public class MainActivity extends Activity {
         if (busy) {
             return;
         }
-        long sinceReset = SystemClock.elapsedRealtime() - lastRefreshElapsedMs;
-        if (lastRefreshElapsedMs > 0 && sinceReset < POST_RESET_GUARD_MS) {
+        long lastAnyRefresh = getLastAnyRefreshElapsedMs();
+        long sinceReset = SystemClock.elapsedRealtime() - lastAnyRefresh;
+        if (lastAnyRefresh > 0 && sinceReset < POST_RESET_GUARD_MS) {
             long waitSec = (POST_RESET_GUARD_MS - sinceReset + 999L) / 1000L;
             showProgressNotice("基带热刷新稳定窗口中，已跳过 Diag 探测（" + waitSec + "s 后可完整读取）");
             refreshStateAsync(false, false);
@@ -1261,17 +1265,19 @@ public class MainActivity extends Activity {
         if (busy || latestSnapshot == null || !latestSnapshot.hasRoot || !latestSnapshot.binaryAvailable) {
             return;
         }
-        long remainCooldown = getRemainingRefreshCooldownSec();
-        if (remainCooldown > 0) {
-            showProgressNotice("冷却保护中：请等待 " + remainCooldown + "s 后再试，避免连续刷新打断基带");
+        long c0 = getRemainingRefreshCooldownSec("slot0");
+        long c1 = getRemainingRefreshCooldownSec("slot1");
+        long cAll = getRemainingRefreshCooldownSec("all");
+        if (c0 > 0 && c1 > 0) {
+            showProgressNotice("冷却保护中：请等待 " + Math.min(c0, c1) + "s 后再试，避免连续刷新打断基带");
             return;
         }
 
         final String[] targets = new String[]{"slot0", "slot1", "all"};
         final String[] items = new String[]{
-                buildRefreshSlotChoiceLabel(0) + "（仅刷新卡 1）",
-                buildRefreshSlotChoiceLabel(1) + "（仅刷新卡 2）",
-                "全部活跃卡槽 (all)"
+                buildRefreshSlotChoiceLabel(0) + (c0 > 0 ? "（仅刷新卡 1 · 冷却中 " + c0 + "s）" : "（仅刷新卡 1）"),
+                buildRefreshSlotChoiceLabel(1) + (c1 > 0 ? "（仅刷新卡 2 · 冷却中 " + c1 + "s）" : "（仅刷新卡 2）"),
+                cAll > 0 ? "全部活跃卡槽 (all · 冷却中 " + cAll + "s)" : "全部活跃卡槽 (all)"
         };
         final String[] actionNames = new String[]{"卡 1 基带热刷新", "卡 2 基带热刷新", "双卡基带热刷新"};
 
@@ -1290,9 +1296,9 @@ public class MainActivity extends Activity {
         if (busy || latestSnapshot == null || !latestSnapshot.hasRoot || !latestSnapshot.binaryAvailable) {
             return;
         }
-        long remainCooldown = getRemainingRefreshCooldownSec();
+        long remainCooldown = getRemainingRefreshCooldownSec(targetArg);
         if (remainCooldown > 0) {
-            showProgressNotice("冷却保护中：请等待 " + remainCooldown + "s 后再试，避免连续刷新打断基带");
+            showProgressNotice(actionTitle + "冷却保护中：请等待 " + remainCooldown + "s 后再试，避免连续刷新打断基带");
             return;
         }
 
@@ -1352,7 +1358,8 @@ public class MainActivity extends Activity {
                 return;
             }
 
-            final boolean allowRefresh = getRemainingRefreshCooldownSec() <= 0;
+            final int allowRefreshS0 = getRemainingRefreshCooldownSec("slot0") <= 0 ? 1 : 0;
+            final int allowRefreshS1 = getRemainingRefreshCooldownSec("slot1") <= 0 ? 1 : 0;
             String inner = RootShell.resolveBinarySnippet()
                     + "[ -n \"$BIN\" ] || { echo 'ERR_NO_BIN'; exit 1; }\n"
                     + "DET=$(\"$BIN\" detect 2>/dev/null | head -n 1)\n"
@@ -1368,31 +1375,37 @@ public class MainActivity extends Activity {
                     + "  CHG_S1=0\n"
                     + "  printf '%s\\n' \"$OUT\" | grep -qE '(/efsprofiles/overideconfig|/nv/item_files/ims/qp_ims_service_enablement_config|/data/iwlan_s2b_config\\.xml|/nv/item_files/data/wlan_config/wlan_offload_config) <-' && CHG_S0=1\n"
                     + "  printf '%s\\n' \"$OUT\" | grep -q '_Subscription01 <-' && CHG_S1=1\n"
+                    + "  ALLOW_REF=0\n"
                     + "  if [ \"$CHG_S0\" -eq 1 ] && [ \"$CHG_S1\" -eq 0 ]; then\n"
                     + "    REFRESH_TARGET='slot0'\n"
+                    + "    ALLOW_REF=" + allowRefreshS0 + "\n"
                     + "  elif [ \"$CHG_S0\" -eq 0 ] && [ \"$CHG_S1\" -eq 1 ]; then\n"
                     + "    REFRESH_TARGET='slot1'\n"
+                    + "    ALLOW_REF=" + allowRefreshS1 + "\n"
                     + "  else\n"
                     + "    REFRESH_TARGET='all'\n"
+                    + "    [ " + allowRefreshS0 + " -eq 1 ] && [ " + allowRefreshS1 + " -eq 1 ] && ALLOW_REF=1\n"
                     + "  fi\n"
                     + "  echo 'VOWIFIX_PHASE:WAIT_FLUSH_6S'\n"
                     + "  sleep 6\n"
-                    + (allowRefresh
-                    ? "  if dumpsys telephony.registry 2>/dev/null | grep -qE 'mCallState=[12]'; then\n"
-                    + "    echo 'ERR_CALL_DURING_WAIT'; exit 2\n"
+                    + "  if [ \"$ALLOW_REF\" -eq 1 ]; then\n"
+                    + "    if dumpsys telephony.registry 2>/dev/null | grep -qE 'mCallState=[12]'; then\n"
+                    + "      echo 'ERR_CALL_DURING_WAIT'; exit 2\n"
+                    + "    fi\n"
+                    + "    echo 'VOWIFIX_PHASE:REFRESH_START'\n"
+                    + "    ROUT=$(\"$BIN\" refresh \"$REFRESH_TARGET\" --no-lock 2>&1)\n"
+                    + "    RRC=$?\n"
+                    + "    printf '%s\\n' \"$ROUT\"\n"
+                    + "    echo \"[$(date '+%Y-%m-%d %H:%M:%S')] INFO: [manual] post-restore refresh target=$REFRESH_TARGET RRC=$RRC | $(echo \"$ROUT\" | tr '\\n' '; ')\" >> '" + RootShell.LOG_PATH + "'\n"
+                    + "    if [ \"$RRC\" -eq 98 ] || printf '%s\\n' \"$ROUT\" | grep -q 'EFS_REFRESH_UNSUPPORTED=1'; then\n"
+                    + "      echo 'VOWIFIX_RESTORE_NEED_REBOOT=1'\n"
+                    + "      exit 0\n"
+                    + "    fi\n"
+                    + "    [ \"$RRC\" -eq 0 ] && echo 'VOWIFIX_REFRESHED=1'\n"
+                    + "    exit $RRC\n"
+                    + "  else\n"
+                    + "    echo 'VOWIFIX_RESTORED_COOLDOWN=1'\n"
                     + "  fi\n"
-                    + "  echo 'VOWIFIX_PHASE:REFRESH_START'\n"
-                    + "  ROUT=$(\"$BIN\" refresh \"$REFRESH_TARGET\" --no-lock 2>&1)\n"
-                    + "  RRC=$?\n"
-                    + "  printf '%s\\n' \"$ROUT\"\n"
-                    + "  echo \"[$(date '+%Y-%m-%d %H:%M:%S')] INFO: [manual] post-restore refresh target=$REFRESH_TARGET RRC=$RRC | $(echo \"$ROUT\" | tr '\\n' '; ')\" >> '" + RootShell.LOG_PATH + "'\n"
-                    + "  if [ \"$RRC\" -eq 98 ] || printf '%s\\n' \"$ROUT\" | grep -q 'EFS_REFRESH_UNSUPPORTED=1'; then\n"
-                    + "    echo 'VOWIFIX_RESTORE_NEED_REBOOT=1'\n"
-                    + "    exit 0\n"
-                    + "  fi\n"
-                    + "  [ \"$RRC\" -eq 0 ] && echo 'VOWIFIX_REFRESHED=1'\n"
-                    + "  exit $RRC\n"
-                    : "  echo 'VOWIFIX_RESTORED_COOLDOWN=1'\n")
                     + "else\n"
                     + "  echo 'VOWIFIX_ALREADY_CLEAN=1'\n"
                     + "fi\n";
@@ -1423,8 +1436,19 @@ public class MainActivity extends Activity {
         }
         stopCountdown();
         boolean refreshed = r.stdout.contains("VOWIFIX_REFRESHED=1");
-        if (refreshed) {
-            lastRefreshElapsedMs = SystemClock.elapsedRealtime();
+        int refreshedSlotMask = parseRefreshedSlotMask(r.stdout);
+        if (refreshedSlotMask == 0 && refreshed) {
+            refreshedSlotMask = REFRESH_MASK_ALL;
+        }
+        boolean anySlotRefreshed = refreshedSlotMask != 0;
+        if (anySlotRefreshed) {
+            long nowElapsed = SystemClock.elapsedRealtime();
+            if ((refreshedSlotMask & REFRESH_MASK_SLOT0) != 0) {
+                lastSlotRefreshElapsedMs[0] = nowElapsed;
+            }
+            if ((refreshedSlotMask & REFRESH_MASK_SLOT1) != 0) {
+                lastSlotRefreshElapsedMs[1] = nowElapsed;
+            }
             schedulePostRefreshProbe();
         }
 
@@ -1460,18 +1484,20 @@ public class MainActivity extends Activity {
             setBusy(false, partialRefresh
                     ? "EFS 已写入并完成 6s 落盘，部分卡槽已完成热刷新，另有卡槽不支持或存在待生效配置，请重启手机 1 次生效"
                     : "EFS 已写入并完成 6s 落盘，当前基带不支持免重启热刷新（无可用 QMI_VS/QMI_PDC 仅刷新能力），请重启手机 1 次生效");
-            refreshStateAsync(true, false, true);
+            refreshStateAsync(!anySlotRefreshed, anySlotRefreshed, true);
             return;
         }
         if (r.stdout.contains("VOWIFIX_RESTORE_NEED_REBOOT=1")) {
             setBusy(false, partialRefresh
                     ? "已还原原始 EFS 备份并完成 6s 落盘，部分卡槽已完成热刷新，另有卡槽不支持或存在待生效配置，请重启手机 1 次生效"
                     : "已还原原始 EFS 备份并完成 6s 落盘，当前基带不支持免重启热刷新，请重启手机 1 次生效");
-            refreshStateAsync(true, false, true);
+            refreshStateAsync(!anySlotRefreshed, anySlotRefreshed, true);
             return;
         }
         if (r.stdout.contains("VOWIFIX_SIMINFO_NEED_REBOOT=1")) {
-            setBusy(false, "已校准 siminfo 策略，当前基带不支持免重启热刷新，请重启手机或开关飞行模式生效");
+            setBusy(false, partialRefresh
+                    ? "已校准 siminfo 策略，部分卡槽已完成热刷新，另有卡槽不支持或存在待生效配置，请重启手机或开关飞行模式生效"
+                    : "已校准 siminfo 策略，当前基带不支持免重启热刷新，请重启手机或开关飞行模式生效");
             refreshStateAsync(false, true, true);
             return;
         }
@@ -1485,8 +1511,10 @@ public class MainActivity extends Activity {
         }
         if (!r.isSuccess()) {
             String err = r.stderr.isEmpty() ? r.stdout : r.stderr;
-            setBusy(false, actionName + "失败 (exit=" + r.exitCode + "): " + summarizeLastLine(err));
-            refreshStateAsync(!refreshed, refreshed, true);
+            setBusy(false, partialRefresh
+                    ? actionName + "部分完成：已有卡槽刷新成功，但另一卡槽通信失败 (exit=" + r.exitCode + "): " + summarizeLastLine(err)
+                    : actionName + "失败 (exit=" + r.exitCode + "): " + summarizeLastLine(err));
+            refreshStateAsync(!anySlotRefreshed, anySlotRefreshed, true);
             return;
         }
 
@@ -1612,11 +1640,65 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 解析原生 refresh 输出中实际成功的卡槽位掩码（bit0=slot0, bit1=slot1）。
+     * 即便汇总退出码为 98（部分不支持/pending）或 1（另一槽通信失败），只要存在
+     * EFS_REFRESH_OK=1 ... sub=<0|1>，仍按实际成功的卡槽记录冷却与保护窗。
+     */
+    static int parseRefreshedSlotMask(String stdout) {
+        if (stdout == null || stdout.isEmpty()) {
+            return 0;
+        }
+        int mask = 0;
+        boolean sawOkWithoutSub = false;
+        String[] lines = stdout.split("\\r?\\n");
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (!line.equals("EFS_REFRESH_OK=1") && !line.startsWith("EFS_REFRESH_OK=1 ")) {
+                continue;
+            }
+            boolean matchedSub = false;
+            String[] tokens = line.split("\\s+");
+            for (int i = 1; i < tokens.length; i++) {
+                if ("sub=0".equals(tokens[i])) {
+                    mask |= REFRESH_MASK_SLOT0;
+                    matchedSub = true;
+                } else if ("sub=1".equals(tokens[i])) {
+                    mask |= REFRESH_MASK_SLOT1;
+                    matchedSub = true;
+                }
+            }
+            if (!matchedSub) {
+                sawOkWithoutSub = true;
+            }
+        }
+        if (mask == 0 && sawOkWithoutSub) {
+            return REFRESH_MASK_ALL;
+        }
+        return mask;
+    }
+
+    private long getLastAnyRefreshElapsedMs() {
+        return Math.max(lastSlotRefreshElapsedMs[0], lastSlotRefreshElapsedMs[1]);
+    }
+
     private long getRemainingRefreshCooldownSec() {
-        if (lastRefreshElapsedMs <= 0L) {
+        return getRemainingRefreshCooldownSec("all");
+    }
+
+    private long getRemainingRefreshCooldownSec(String targetArg) {
+        long lastElapsed;
+        if ("slot0".equals(targetArg)) {
+            lastElapsed = lastSlotRefreshElapsedMs[0];
+        } else if ("slot1".equals(targetArg)) {
+            lastElapsed = lastSlotRefreshElapsedMs[1];
+        } else {
+            lastElapsed = getLastAnyRefreshElapsedMs();
+        }
+        if (lastElapsed <= 0L) {
             return 0L;
         }
-        long elapsed = SystemClock.elapsedRealtime() - lastRefreshElapsedMs;
+        long elapsed = SystemClock.elapsedRealtime() - lastElapsed;
         if (elapsed >= REFRESH_COOLDOWN_MS) {
             return 0L;
         }
